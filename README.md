@@ -34,8 +34,8 @@ User input is handled locally for immediate feedback, then sent as a typed event
 | Typed protocol v1 and validation | Draft implemented |
 | Typed layout engine | Initial Row/Column/Stack pass; Grid and sizing remain incomplete ([details](docs/layout-engine.md)) |
 | Renderer | Initial softbuffer paint of laid-out trees (bitmap text placeholder); wgpu not implemented |
-| WebSocket app connection | Not implemented |
-| Live native UI rendering | Built-in demo trees render through layout + renderer; live app data not implemented |
+| WebSocket app connection | Implemented for Local apps (JSON development encoding; binary codec still future) |
+| Live native UI rendering | Built-in demo trees and live Local app Snapshots/Patches render through layout + renderer |
 | Crystal SDK | Specification only |
 | Native accessibility bridge | Specification only |
 

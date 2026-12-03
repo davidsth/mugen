@@ -1,6 +1,6 @@
 # Mugen protocol v1
 
-Status: **contract draft for the v0.2 milestone**. This document describes the intended wire contract; it does not claim that the shell's WebSocket transport or native renderer is implemented.
+Status: **contract draft for the v0.2 milestone**. As of Step 5 (Dec 3, 2026) the shell implements this contract over WebSocket for Local apps using the JSON development encoding below; the production binary codec, identity/signature system, and AccessKit bridge are not implemented.
 
 ## Goals and boundaries
 
@@ -80,6 +80,17 @@ Accessibility is a core product requirement and a release-blocking acceptance cr
 - **No pointer-only features:** all functionality must be operable with keyboard and assistive technology. Do not communicate state by color, shape, position, or animation alone; respect reduced-motion and text scaling where applicable.
 - **Testing gate:** each component needs semantic-tree tests and keyboard/focus tests. End-to-end acceptance must include screen-reader testing on supported desktop platforms. A feature that cannot be represented and operated correctly through the accessibility tree is not complete.
 
+## JSON development encoding (Step 5)
+
+The shell (`crates/shell/src/wire.rs`) and the Crystal demo app serialize the typed model as JSON so messages can be inspected with curl and in logs. This is a development encoding, not the production binary codec.
+
+- Every message is an object with a `"type"` field: `Hello`, `Welcome`, `Snapshot`, `Patch`, `Event`, `ResyncRequest`, `EventAck`, `EventError`, `Ping`, `Pong`.
+- Field names are snake_case mirrors of the Rust types. Enums are strings (e.g. `"kind": "Button"`, `"event": "Click"`). `Length` is `"Auto"`, `"Fill"`, `{"Px": 120.0}`, or `{"Percent": 50.0}`. `Color` is `{"r":…,"g":…,"b":…,"a":…}`. `Event` values are tagged: `{"kind":"None"}` / `{"kind":"Text","value":"…"}` / etc.
+- Node sub-objects (`layout`, `style`, `props`, `accessibility`) may be omitted; missing fields take protocol defaults. Decoders must reject malformed input without panicking and cap message size (shell: 4 MiB).
+- Patch application (shell `tree_store`): `base_version` must equal the current tree version; upserts replace a node in place (root id replaces the root; a new id is appended as a child of the root), deletes remove subtrees, moves reparent. Application is atomic — validate, apply to a clone, validate the result, swap only on success. On a version gap or invalid patch the shell keeps the last good tree and sends `ResyncRequest`.
+- Reconnect: the first `Snapshot` on a new connection always replaces the tree after validation, even at a lower version (a restarted server resets its version). This is the interim hot-reload story.
+- Golden vectors: `docs/golden/*.json` (Hello, Welcome, demo Snapshot, toggle Patch, click Event, ResyncRequest) are the shared Rust↔Crystal reference. Rust tests decode each into protocol types and re-encode client messages equivalently; the Crystal demo emits/accepts the same shapes. Change the wire format only by changing the goldens and both implementations together.
+
 ## Explicit non-goals for v0.2
 
-No live WebSocket connection in the shell, no complete renderer/layout engine, no Crystal SDK implementation in this repository, no production binary codec, no app identity/signature system, and no working demo app are delivered by this protocol-specification milestone.
+No complete renderer/layout engine (Grid, shrink/overflow, scroll-aware layout, and renderer-backed text metrics remain incomplete), no Crystal SDK implementation in this repository, no production binary codec, no app identity/signature system, no text editing or keyboard/focus model in the shell, and no AccessKit bridge are delivered by this milestone. The WebSocket connection and JSON encoding above are implemented for Local apps only.

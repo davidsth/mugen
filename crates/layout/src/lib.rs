@@ -78,8 +78,11 @@ fn measure(node: &Node, available: Size) -> Size {
         },
     };
     let intrinsic = if node.kind == NodeKind::Text {
-        // Approximate only: 8 logical px per character, 20 px line height.
-        Size { width: node.text.chars().count() as f32 * 8.0, height: if node.text.is_empty() { 0.0 } else { 20.0 } }
+        // Aligned with the renderer's bitmap font: 6 dots per glyph
+        // at 2.0 logical px per dot = 12 logical px per character,
+        // 20 px line height. (Was 8 px/char, which under-measured
+        // every Text node by a third; real shaping comes later.)
+        Size { width: node.text.chars().count() as f32 * 12.0, height: if node.text.is_empty() { 0.0 } else { 20.0 } }
     } else if node.children.is_empty() {
         Size { width: 0.0, height: 0.0 }
     } else { content };
@@ -175,8 +178,17 @@ mod tests {
         let root = node(1, LayoutKind::Row, vec![Node::text(2,"ab"), Node::text(3,"abc")]);
         let result = layout(&root, 100.0, 40.0);
         assert_eq!(get(&result,2).x, 0.0);
-        assert_eq!(get(&result,2).width, 16.0);
-        assert_eq!(get(&result,3).x, 16.0);
+        assert_eq!(get(&result,2).width, 24.0);
+        assert_eq!(get(&result,3).x, 24.0);
+    }
+    #[test] fn text_width_is_twelve_px_per_char() {
+        // Must match the renderer's bitmap font advance (6 dots x
+        // 2.0 logical px). A regression to 8 px/char clips text.
+        let root = node(1, LayoutKind::Column, vec![Node::text(2,"hello"), Node::text(3,"")]);
+        let result = layout(&root, 200.0, 100.0);
+        assert_eq!(get(&result,2).width, 5.0 * 12.0);
+        assert_eq!(get(&result,3).width, 0.0);
+        assert_eq!(get(&result,3).height, 0.0);
     }
     #[test] fn column_respects_gap_and_padding() {
         let mut root = node(1, LayoutKind::Column, vec![Node::text(2,"a"),Node::text(3,"b")]);

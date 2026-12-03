@@ -1,0 +1,10 @@
+{
+  "type": "Event",
+  "event_id": 1,
+  "tree_version": 1,
+  "node_id": 121,
+  "kind": "Click",
+  "value": {
+    "kind": "None"
+  }
+}
