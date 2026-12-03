@@ -12,9 +12,10 @@ path = "src/main.rs"
 [dependencies]
 winit = "0.30"
 softbuffer = "0.4"
+mugen-protocol = { path = "../protocol" }
+mugen-layout = { path = "../layout" }
+mugen-renderer = { path = "../renderer" }
 
-# Step 3/5, when the wgpu renderer lands:
-# mugen-layout = { path = "../layout" }
-# mugen-renderer = { path = "../renderer" }
+# Step 5, when the shell connects to app servers over WebSocket:
 # tokio = { version = "1", features = ["full"] }
 # tokio-tungstenite = "0.26"  # WebSocket transport for v0

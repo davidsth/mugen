@@ -3,11 +3,13 @@ name = "mugen-renderer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Mugen renderer (Step 3 placeholder)."
+description = "Mugen renderer: paints laid-out protocol trees into a softbuffer pixel buffer."
 
 [dependencies]
+mugen-protocol = { path = "../protocol" }
+mugen-layout = { path = "../layout" }
 
-# Add in Step 3 (macOS: Metal backend via wgpu, Xcode command-line tools required):
+# Later steps (macOS: Metal backend via wgpu, Xcode command-line tools required):
 # wgpu = "26"
 # winit = "0.30"
 # cosmic-text = "0.14"
