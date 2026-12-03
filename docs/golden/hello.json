@@ -1,0 +1,6 @@
+{
+  "type": "Hello",
+  "protocol_version": 1,
+  "app_id": "127.0.0.1:4000",
+  "shell_version": "0.1.0"
+}

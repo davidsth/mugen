@@ -10,30 +10,45 @@
 //!   MUGEN_LOCAL_APP=127.0.0.1:4000 cargo run -p mugen-shell
 //!
 //! That registers the endpoint as a joined app: a new sidebar icon
-//! appears, and the browser logs it. It does NOT yet fetch/render the
-//! app's Snapshot over WebSocket — that is the immediate next step
-//! (Step 5). Until then, a local app's pane shows a browser-built
-//! protocol tree saying so, and the demo server can be verified
-//! separately with curl (see the demo repo README). Claiming
-//! otherwise would be dishonest.
+//! appears, and (Step 5) the shell connects to `ws://<endpoint>/ws`,
+//! sends Hello, and renders the Snapshot/Patches the app server
+//! sends. Clicks on a live local app are sent back as protocol
+//! Events. Until the first Snapshot arrives, a local app's pane
+//! shows a browser-built status tree (endpoint + connection state).
+//! The demo server can still be verified separately with curl (see
+//! the demo repo README).
 //!
 //! Rendering: each pane is a protocol v1 tree, laid out by
 //! mugen-layout and painted by mugen-renderer into the softbuffer
 //! (CPU pixels) on purpose for v0.1: no GPU shaders, no HTML/CSS/JS,
 //! just a pixel buffer you own. The wgpu renderer replaces the
 //! softbuffer paint later, keeping the same tree/layout ideas.
-//! Clicking a Button in a pane logs the Event the shell would send
-//! the app in Step 5 (idempotent event_id included).
+//! Clicking a Button in a built-in pane logs the Event (idempotent
+//! event_id included); in a live local app the Event is sent.
+//!
+//! Debug hooks: `MUGEN_SELECT_LOCAL=1` selects the first local app
+//! at startup; `MUGEN_SELFTEST_CLICK=<node_id>` synthesizes one
+//! Click for that node after the first live Snapshot.
 
-use std::{env, num::NonZeroU32, rc::Rc};
+mod tree_store;
+mod wire;
+mod ws_client;
+
+use std::{
+    env,
+    num::NonZeroU32,
+    rc::Rc,
+    sync::mpsc::{channel, Receiver, Sender},
+};
 
 use mugen_layout::layout;
 use mugen_protocol::{
-    validate_snapshot, Align, Color, EventBinding, EventKind, Insets, LayoutKind, Length, Node,
-    NodeKind, Snapshot,
+    validate_snapshot, Align, ClientMessage, Color, Event as ProtocolEvent, EventBinding,
+    EventKind, EventValue, Insets, LayoutKind, Length, Node, NodeKind, ServerMessage, Snapshot,
 };
 use mugen_renderer::{hit_test, paint};
 use softbuffer::{Context, Surface};
+use tree_store::TreeStore;
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
@@ -41,6 +56,14 @@ use winit::{
     event_loop::{ActiveEventLoop, EventLoop, OwnedDisplayHandle},
     window::{Window, WindowId},
 };
+use ws_client::{ConnStatus, Inbound};
+
+/// Winit user event: a WebSocket thread has queued inbound items
+/// for the shell to drain (see `ws_client`).
+#[derive(Debug, Clone, Copy)]
+enum UserEvent {
+    WsWake,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -48,7 +71,6 @@ enum Kind {
     Store,
     Atlas,
     Pulse,
-    Local,
 }
 
 #[derive(Clone)]
@@ -58,10 +80,32 @@ struct JoinedApp {
     /// Local web-server endpoint, e.g. "127.0.0.1:4000".
     /// None for the built-in demo panes.
     endpoint: Option<String>,
-    /// The protocol tree rendered in this app's pane. Built-in demo
-    /// trees for now; Step 5 replaces the Local tree with the
-    /// Snapshot sent by that app's server.
+    /// The protocol tree rendered in this app's pane: a built-in
+    /// demo tree, a status tree (local app, not yet live), or the
+    /// live tree from the app server's Snapshot/Patches.
     tree: Node,
+    /// Version of `tree` as the app server numbers it. Built-in
+    /// demo trees are version 1; a local app is 0 until its first
+    /// Snapshot lands.
+    tree_version: u64,
+    /// True once a local app's first Snapshot has been applied.
+    live: bool,
+    /// WebSocket connection state (local apps only; built-ins stay
+    /// Disconnected and never render it).
+    status: ConnStatus,
+    /// Outbound channel to this app's WebSocket thread: encoded
+    /// client-message JSON strings. None for built-in panes.
+    outbound: Option<Sender<String>>,
+    /// Authoritative tree + version for a live local app. `tree`
+    /// mirrors `store.root()` after every successful apply.
+    store: Option<TreeStore>,
+    /// Per-connection state (P0-3): true from (re)connect until the
+    /// first Snapshot of this connection lands. While true, Patches
+    /// are not applied against the previous connection's tree —
+    /// the shell asks for a resync instead. The first Snapshot
+    /// always replaces the tree, even at a lower version (the app
+    /// server may have restarted and reset its version counter).
+    awaiting_snapshot: bool,
 }
 
 fn rgb(r: u32, g: u32, b: u32) -> u32 {
@@ -153,7 +197,7 @@ fn validated(tree: Node) -> Node {
     }
 }
 
-fn demo_tree(kind: Kind, endpoint: Option<&str>) -> Node {
+fn demo_tree(kind: Kind) -> Node {
     let tree = match kind {
         Kind::Tasks => {
             let mut root = column(1, 12.0, 16.0);
@@ -276,22 +320,24 @@ fn demo_tree(kind: Kind, endpoint: Option<&str>) -> Node {
             }
             root
         }
-        Kind::Local => {
-            let mut root = column(1, 12.0, 16.0);
-            root.children.push(Node::text(2, "Local app"));
-            root.children
-                .push(Node::text(3, endpoint.unwrap_or("127.0.0.1:4000")));
-            root.children
-                .push(Node::text(4, "Step 5 renders this app over WebSocket"));
-            let mut reconnect = button(5, "Reconnect", "local.reconnect");
-            reconnect.layout.width = Length::Px(160.0);
-            let mut reconnect_row = row(6, 0.0);
-            reconnect_row.children.push(reconnect);
-            root.children.push(reconnect_row);
-            root
-        }
     };
     validated(tree)
+}
+
+/// Pane content for a local app with no live tree yet: endpoint,
+/// connection status, and the last error while reconnecting.
+fn status_tree(endpoint: &str, status: &ConnStatus) -> Node {
+    let mut root = column(1, 12.0, 16.0);
+    root.children.push(Node::text(2, "Local app"));
+    root.children.push(Node::text(3, endpoint));
+    let status_text = match status {
+        ConnStatus::Connecting => "Connecting...".to_string(),
+        ConnStatus::Connected => "Connected - waiting for Snapshot".to_string(),
+        ConnStatus::Reconnecting { error } => format!("Reconnecting: {error}"),
+        ConnStatus::Disconnected => "Disconnected".to_string(),
+    };
+    root.children.push(Node::text(4, status_text));
+    validated(root)
 }
 
 fn find_handler(node: &Node, target: u64) -> Option<String> {
@@ -347,25 +393,49 @@ fn built_in_apps() -> Vec<JoinedApp> {
             name: "Tasks",
             colour: 0x2563eb,
             endpoint: None,
-            tree: demo_tree(Kind::Tasks, None),
+            tree: demo_tree(Kind::Tasks),
+            tree_version: 1,
+            live: false,
+            status: ConnStatus::Disconnected,
+            outbound: None,
+            store: None,
+            awaiting_snapshot: false,
         },
         JoinedApp {
             name: "Store",
             colour: 0x059669,
             endpoint: None,
-            tree: demo_tree(Kind::Store, None),
+            tree: demo_tree(Kind::Store),
+            tree_version: 1,
+            live: false,
+            status: ConnStatus::Disconnected,
+            outbound: None,
+            store: None,
+            awaiting_snapshot: false,
         },
         JoinedApp {
             name: "Atlas",
             colour: 0x7c3aed,
             endpoint: None,
-            tree: demo_tree(Kind::Atlas, None),
+            tree: demo_tree(Kind::Atlas),
+            tree_version: 1,
+            live: false,
+            status: ConnStatus::Disconnected,
+            outbound: None,
+            store: None,
+            awaiting_snapshot: false,
         },
         JoinedApp {
             name: "Pulse",
             colour: 0xe11d48,
             endpoint: None,
-            tree: demo_tree(Kind::Pulse, None),
+            tree: demo_tree(Kind::Pulse),
+            tree_version: 1,
+            live: false,
+            status: ConnStatus::Disconnected,
+            outbound: None,
+            store: None,
+            awaiting_snapshot: false,
         },
     ]
 }
@@ -379,9 +449,209 @@ struct App {
     mouse_x: f64,
     mouse_y: f64,
     next_event_id: u64,
+    /// Inbound items from the per-app WebSocket threads.
+    inbound_rx: Receiver<Inbound>,
+    /// `MUGEN_SELFTEST_CLICK=<node_id>`: synthesize one Click for
+    /// this node after the first live Snapshot (debug hook).
+    selftest_click: Option<u64>,
+    selftest_done: bool,
 }
 
 impl App {
+    /// Encode and queue one client message for a local app's
+    /// WebSocket thread. Logs instead of failing: a dead thread
+    /// surfaces as a Reconnecting status on its own.
+    fn send_client(&self, app_index: usize, message: &ClientMessage) {
+        let Some(app) = self.apps.get(app_index) else {
+            return;
+        };
+        let Some(outbound) = &app.outbound else {
+            return;
+        };
+        match wire::encode_client_message(message) {
+            Ok(text) => {
+                if let Err(err) = outbound.send(text) {
+                    eprintln!("Mugen: failed to queue message for app {app_index}: {err}");
+                }
+            }
+            Err(err) => eprintln!("Mugen: failed to encode message for app {app_index}: {err}"),
+        }
+    }
+
+    /// Apply one server message to a local app. Returns true when
+    /// the pane content changed and a redraw is needed.
+    fn handle_server_message(&mut self, app_index: usize, message: ServerMessage) -> bool {
+        match message {
+            ServerMessage::Welcome {
+                protocol_version,
+                app_name,
+            } => {
+                println!(
+                    "Mugen: welcome from app {app_index}: {app_name} (protocol {protocol_version})"
+                );
+                false
+            }
+            ServerMessage::Snapshot(snapshot) => {
+                let snapshot = *snapshot;
+                let mut resync: Option<ClientMessage> = None;
+                let mut selftest: Option<(u64, u64)> = None;
+                let changed = {
+                    let Some(app) = self.apps.get_mut(app_index) else {
+                        return false;
+                    };
+                    // P0-3: a Snapshot always replaces the tree
+                    // (after validation), even when its version is
+                    // lower than the previous connection's — the app
+                    // server may have restarted and reset its
+                    // version counter. TreeStore::apply_snapshot
+                    // deliberately has no version-monotonicity
+                    // check; only Patches require a base match.
+                    let previous_version = app.tree_version;
+                    let was_awaiting = app.awaiting_snapshot;
+                    let result = match &mut app.store {
+                        Some(store) => store.apply_snapshot(snapshot),
+                        None => match TreeStore::from_snapshot(snapshot) {
+                            Ok(store) => {
+                                app.store = Some(store);
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        },
+                    };
+                    match result {
+                        Ok(()) => {
+                            let first_live = !app.live;
+                            if let Some(store) = &app.store {
+                                app.tree = store.root().clone();
+                                app.tree_version = store.version();
+                            }
+                            app.live = true;
+                            app.awaiting_snapshot = false;
+                            if was_awaiting && app.tree_version < previous_version {
+                                println!(
+                                    "Mugen: app {app_index} snapshot applied v{} (replaced v{} after reconnect; server version reset)",
+                                    app.tree_version, previous_version
+                                );
+                            } else {
+                                println!(
+                                    "Mugen: app {app_index} snapshot applied v{}",
+                                    app.tree_version
+                                );
+                            }
+                            if first_live {
+                                if let Some(node_id) = self.selftest_click {
+                                    if !self.selftest_done {
+                                        selftest = Some((node_id, app.tree_version));
+                                    }
+                                }
+                            }
+                            true
+                        }
+                        Err(err) => {
+                            eprintln!("Mugen: app {app_index} snapshot rejected: {err}");
+                            resync = Some(ClientMessage::ResyncRequest {
+                                have_version: app.tree_version,
+                            });
+                            false
+                        }
+                    }
+                };
+                if let Some(message) = resync {
+                    self.send_client(app_index, &message);
+                }
+                if let Some((node_id, tree_version)) = selftest {
+                    self.selftest_done = true;
+                    let event_id = self.next_event_id;
+                    self.next_event_id += 1;
+                    println!(
+                        "Mugen: SELFTEST synthesized Click node {node_id} (event_id {event_id}, tree version {tree_version})"
+                    );
+                    self.send_client(
+                        app_index,
+                        &ClientMessage::Event(ProtocolEvent {
+                            event_id,
+                            tree_version,
+                            node_id,
+                            kind: EventKind::Click,
+                            value: EventValue::None,
+                        }),
+                    );
+                }
+                changed
+            }
+            ServerMessage::Patch(patch) => {
+                let mut resync: Option<ClientMessage> = None;
+                let changed = {
+                    let Some(app) = self.apps.get_mut(app_index) else {
+                        return false;
+                    };
+                    // P0-3: before this connection's first Snapshot,
+                    // never apply a Patch against the previous
+                    // connection's tree (its base_version could match
+                    // by coincidence after a server restart).
+                    if app.awaiting_snapshot {
+                        eprintln!(
+                            "Mugen: app {app_index} patch before first snapshot of this connection; requesting resync"
+                        );
+                        resync = Some(ClientMessage::ResyncRequest {
+                            have_version: app.tree_version,
+                        });
+                        false
+                    } else {
+                        match &mut app.store {
+                            Some(store) => match store.apply_patch(patch) {
+                                Ok(()) => {
+                                    app.tree = store.root().clone();
+                                    app.tree_version = store.version();
+                                    println!(
+                                        "Mugen: app {app_index} patch applied (tree version {})",
+                                        app.tree_version
+                                    );
+                                    true
+                                }
+                                Err(err) => {
+                                    eprintln!(
+                                    "Mugen: app {app_index} patch rejected: {err}; requesting resync"
+                                );
+                                    resync = Some(ClientMessage::ResyncRequest {
+                                        have_version: store.version(),
+                                    });
+                                    false
+                                }
+                            },
+                            None => {
+                                eprintln!(
+                                    "Mugen: app {app_index} patch before any snapshot; requesting resync"
+                                );
+                                resync = Some(ClientMessage::ResyncRequest { have_version: 0 });
+                                false
+                            }
+                        }
+                    }
+                };
+                if let Some(message) = resync {
+                    self.send_client(app_index, &message);
+                }
+                changed
+            }
+            ServerMessage::EventError {
+                event_id,
+                code,
+                message,
+            } => {
+                eprintln!(
+                    "Mugen: app {app_index} event error (event_id {event_id}, {code:?}): {message}"
+                );
+                false
+            }
+            ServerMessage::Ping { .. } | ServerMessage::Pong { .. } => {
+                // Keepalives are answered in the WebSocket thread and
+                // normally never forwarded; ignore defensively.
+                false
+            }
+        }
+    }
+
     fn draw(&mut self) {
         let Some(window) = &self.window else { return };
         let Some(surface) = &mut self.surface else {
@@ -450,8 +720,9 @@ impl App {
         }
 
         // Pane content: lay out the active app's protocol tree into
-        // the content rect and paint it. Step 5 feeds this from the
-        // app server's Snapshot instead of a built-in demo tree.
+        // the content rect and paint it. For local apps this is the
+        // live tree from the app server (or the status tree until
+        // the first Snapshot lands).
         let main_x = sidebar_w;
         let main_w = w.saturating_sub(main_x);
         let logical_w = main_w as f32 / scale as f32;
@@ -472,7 +743,55 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<UserEvent> for App {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UserEvent) {
+        let mut need_redraw = false;
+        while let Ok(inbound) = self.inbound_rx.try_recv() {
+            match inbound {
+                Inbound::Status { app_index, status } => {
+                    if let Some(app) = self.apps.get_mut(app_index) {
+                        let endpoint = app.endpoint.as_deref().unwrap_or("?");
+                        match &status {
+                            ConnStatus::Connecting => {
+                                println!("Mugen: app {app_index} ({endpoint}) connecting")
+                            }
+                            ConnStatus::Connected => {
+                                println!("Mugen: app {app_index} ({endpoint}) connected");
+                                // P0-3: new connection — the next
+                                // Snapshot replaces the tree (even at
+                                // a lower version); Patches wait.
+                                app.awaiting_snapshot = true;
+                            }
+                            ConnStatus::Reconnecting { error } => {
+                                println!(
+                                    "Mugen: app {app_index} ({endpoint}) reconnecting: {error}"
+                                )
+                            }
+                            ConnStatus::Disconnected => {
+                                println!("Mugen: app {app_index} ({endpoint}) disconnected")
+                            }
+                        }
+                        app.status = status;
+                        if !app.live {
+                            if let Some(endpoint) = app.endpoint.clone() {
+                                app.tree = status_tree(&endpoint, &app.status);
+                            }
+                        }
+                        need_redraw = true;
+                    }
+                }
+                Inbound::Server { app_index, message } => {
+                    need_redraw |= self.handle_server_message(app_index, message);
+                }
+            }
+        }
+        if need_redraw {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -529,8 +848,9 @@ impl ApplicationHandler for App {
                             }
                         }
                     } else {
-                        // Content click: hit-test the active tree and
-                        // log the Event Step 5 will send to the app.
+                        // Content click: hit-test the active tree.
+                        // Live local apps get the Event over
+                        // WebSocket; built-in panes just log it.
                         let content_top = s(60.0); // header 56 + accent 4
                         if self.mouse_y >= content_top {
                             let lx = ((self.mouse_x - s(72.0)) / scale) as f32;
@@ -549,10 +869,46 @@ impl ApplicationHandler for App {
                             if let Some((node_id, handler)) = hit {
                                 let event_id = self.next_event_id;
                                 self.next_event_id += 1;
-                                println!(
-                                    "Mugen: event Click node {} handler {} (event_id {}; Step 5 sends this to the app over WebSocket)",
-                                    node_id, handler, event_id
-                                );
+                                let live_target = self.apps.get(self.selected).and_then(|app| {
+                                    if app.live {
+                                        app.outbound
+                                            .clone()
+                                            .map(|outbound| (outbound, app.tree_version))
+                                    } else {
+                                        None
+                                    }
+                                });
+                                match live_target {
+                                    Some((outbound, tree_version)) => {
+                                        let message = ClientMessage::Event(ProtocolEvent {
+                                            event_id,
+                                            tree_version,
+                                            node_id,
+                                            kind: EventKind::Click,
+                                            value: EventValue::None,
+                                        });
+                                        match wire::encode_client_message(&message) {
+                                            Ok(text) => match outbound.send(text) {
+                                                Ok(()) => println!(
+                                                    "Mugen: sent event Click node {} handler {} (event_id {}) to app over WebSocket",
+                                                    node_id, handler, event_id
+                                                ),
+                                                Err(err) => eprintln!(
+                                                    "Mugen: failed to queue event Click node {} (event_id {}): {}",
+                                                    node_id, event_id, err
+                                                ),
+                                            },
+                                            Err(err) => eprintln!(
+                                                "Mugen: failed to encode event Click node {} (event_id {}): {}",
+                                                node_id, event_id, err
+                                            ),
+                                        }
+                                    }
+                                    None => println!(
+                                        "Mugen: event Click node {} handler {} (event_id {}; log only, no live app connection)",
+                                        node_id, handler, event_id
+                                    ),
+                                }
                             }
                         }
                     }
@@ -575,11 +931,16 @@ fn main() {
         println!("Mugen: added local app at {}", endpoint);
         println!("Mugen:   manifest: http://{}/manifest", endpoint);
         println!("Mugen:   websocket: ws://{}/ws", endpoint);
-        println!("Mugen:   (v0.1 registers the endpoint; Snapshot rendering over WebSocket is the next step.)");
         apps.push(JoinedApp {
             name: "Local",
             colour: 0x0ea5e9,
-            tree: demo_tree(Kind::Local, Some(&endpoint)),
+            tree: status_tree(&endpoint, &ConnStatus::Connecting),
+            tree_version: 0,
+            live: false,
+            status: ConnStatus::Disconnected,
+            outbound: None,
+            store: None,
+            awaiting_snapshot: true,
             endpoint: Some(endpoint),
         });
     }
@@ -594,17 +955,48 @@ fn main() {
     }
     println!("Tip: cargo run -p mugen-shell -- --app 127.0.0.1:4000");
 
-    let event_loop = EventLoop::new().unwrap();
+    // Debug hooks (headless verification): MUGEN_SELECT_LOCAL=1
+    // selects the first local app; MUGEN_SELFTEST_CLICK=<node_id>
+    // synthesizes one Click after the first live Snapshot.
+    let mut selected = 0;
+    if env::var("MUGEN_SELECT_LOCAL").is_ok_and(|v| v == "1") {
+        if let Some(idx) = apps.iter().position(|app| app.endpoint.is_some()) {
+            selected = idx;
+        }
+    }
+    let selftest_click = env::var("MUGEN_SELFTEST_CLICK")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build().unwrap();
+    let proxy = event_loop.create_proxy();
+    let (inbound_tx, inbound_rx) = channel::<Inbound>();
+    for (idx, app) in apps.iter_mut().enumerate() {
+        if let Some(endpoint) = app.endpoint.clone() {
+            app.outbound = Some(ws_client::spawn(
+                idx,
+                endpoint,
+                inbound_tx.clone(),
+                proxy.clone(),
+            ));
+            app.status = ConnStatus::Connecting;
+        }
+    }
+    drop(inbound_tx);
+
     let context = Context::new(event_loop.owned_display_handle()).unwrap();
     let mut app = App {
         context,
         window: None,
         surface: None,
         apps,
-        selected: 0,
+        selected,
         mouse_x: 0.0,
         mouse_y: 0.0,
         next_event_id: 1,
+        inbound_rx,
+        selftest_click,
+        selftest_done: false,
     };
     event_loop.run_app(&mut app).unwrap();
 }

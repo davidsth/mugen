@@ -277,10 +277,17 @@ unless it is a general node/capability with a protocol version.
   text placeholder, Button hit-testing, accessibility list). wgpu
   painting and the AccessKit bridge are not implemented, and no live
   app tree is rendered yet.
-- The shell does NOT yet fetch/render a Snapshot over WebSocket.
-  A local app's pane is a placeholder layout in v0.1. The next step
-  (Step 5) is to connect `ws://<ip:port>/ws` and render the Snapshot.
-  Do not describe v0.1 as rendering live app data.
+- Step 5 landed (Dec 3, 2026): the shell connects to
+  `ws://<ip:port>/ws` for Local apps, renders the server's Snapshot,
+  sends Click Events, and applies Patches atomically (version-checked;
+  a gap or invalid patch keeps the last good tree and requests a
+  resync). Reconnect uses backoff, and the first Snapshot on a new
+  connection always replaces the tree — a restarted server's version
+  reset is accepted (the interim hot-reload story). The wire encoding
+  is JSON for development (see docs/protocol-v1.md and docs/golden/);
+  the production binary codec is still future work. Text editing,
+  keyboard/focus handling, and the AccessKit bridge are NOT done —
+  do not describe Step 5 as a complete interactive browser.
 - The demo app repo is a separate, stdlib-only Crystal web server
   (manifest, health, WebSocket Snapshot/Patch for a task list).
   It is a local development server, not a published app.

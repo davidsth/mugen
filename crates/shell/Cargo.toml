@@ -15,7 +15,12 @@ softbuffer = "0.4"
 mugen-protocol = { path = "../protocol" }
 mugen-layout = { path = "../layout" }
 mugen-renderer = { path = "../renderer" }
-
-# Step 5, when the shell connects to app servers over WebSocket:
-# tokio = { version = "1", features = ["full"] }
-# tokio-tungstenite = "0.26"  # WebSocket transport for v0
+# Step 5 WebSocket client (see PR for full justification):
+# tungstenite: synchronous WebSocket transport for ws:// app servers
+#   (no TLS needed for local ws:// endpoints; one thread per app).
+# serde + serde_json: JSON wire codec for protocol v1 in the shell.
+#   The protocol crate stays serialization-free by design; the shell
+#   owns the wire format (src/wire.rs) until a binary codec is chosen.
+tungstenite = "0.26"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
