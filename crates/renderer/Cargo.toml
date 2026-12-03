@@ -8,9 +8,9 @@ description = "Mugen renderer: paints laid-out protocol trees into a softbuffer 
 [dependencies]
 mugen-protocol = { path = "../protocol" }
 mugen-layout = { path = "../layout" }
+cosmic-text = "0.19"
 
 # Later steps (macOS: Metal backend via wgpu, Xcode command-line tools required):
 # wgpu = "26"
 # winit = "0.30"
-# cosmic-text = "0.14"
 # accesskit = "0.19"

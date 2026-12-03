@@ -1,10 +1,52 @@
-//! Deterministic two-pass layout for Mugen protocol trees.
+//! Taffy-backed layout for Mugen protocol trees
+//! (spike: taffy-cosmic-text).
 //!
-//! This first implementation deliberately has no renderer dependency. It computes
-//! geometry from typed protocol values and uses conservative intrinsic text sizing.
-//! Text shaping/measurement can be injected in a later milestone.
+//! Same public API as the hand-rolled engine it replaces —
+//! `layout(root, width, height) -> Vec<LaidOut>` in preorder,
+//! logical pixels — but the geometry now comes from Taffy
+//! (flexbox/grid/block) instead of a bespoke Row/Column/Stack
+//! pass, and leaf text sizes come from cosmic-text shaping via
+//! [`text`] instead of an 8px-per-character guess. The renderer
+//! paints with the same metrics, so measured and painted text
+//! agree by construction.
+//!
+//! Protocol -> Taffy mapping (see SPIKE.md for the full table):
+//! - Row/Column -> flex row/column. Grid -> flex row with wrap
+//!   (protocol v1 has no track definitions yet — a documented
+//!   protocol gap, not a Taffy limit). Stack -> single-cell CSS
+//!   grid with every child placed in cell (1,1), which sizes the
+//!   cell to the largest child exactly like the old overlay pass.
+//! - Align -> align_items (+ justify_items for Stack, whose old
+//!   semantics aligned both axes). Justify -> justify_content.
+//! - Length: Auto -> auto, Px -> length, Percent(v) ->
+//!   percent(v/100), Fill -> percent(100%). Fill and
+//!   Percent(100) therefore coincide; the old engine resolved
+//!   Fill against the parent's content box, which is what 100%
+//!   means in Taffy too.
+//! - gap/padding/min/max/grow/shrink map 1:1. Box sizing is
+//!   border-box, matching the old engine (padding inside the
+//!   node's rect).
+//! - Root sizing preserves the old contract: the root is first
+//!   measured at max-content, its own Length is resolved against
+//!   the viewport, clamped to the viewport, then laid out at
+//!   that definite size. An Auto root in a big viewport stays
+//!   content-sized instead of stretching to fill.
+//!
+//! Failure handling: protocol trees are untrusted input. Any
+//! Taffy error (or a poisoned text lock) degrades to zero-sized
+//! rects for every node — the shell keeps its last frame and
+//! stays alive — rather than panicking. No `unwrap` on tree
+//! data anywhere in this crate.
 
-use mugen_protocol::{Align, Axis, LayoutKind, Length, Node, NodeKind, Justify};
+pub mod text;
+
+pub use text::{measure_text, measure_text_wrapped, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT};
+
+use mugen_protocol::{Align, Justify, LayoutKind, Length, Node, NodeKind};
+use taffy::prelude::*;
+use taffy::style::{AlignItems, BoxSizing, Display, FlexDirection, FlexWrap};
+use taffy::tree::{LayoutInput, LayoutOutput};
+use taffy::TaffyTree;
 
 /// Computed geometry for a protocol node, in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -16,32 +58,56 @@ pub struct LaidOut {
     pub height: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Size { width: f32, height: f32 }
+/// Intrinsic content carried for leaf measurement. Only leaves
+/// (childless nodes) get a context; containers are sized by
+/// Taffy from their children.
+enum NodeContext {
+    Text(String),
+    Button(String),
+    Input(String),
+    Empty,
+}
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Rect { x: f32, y: f32, width: f32, height: f32 }
+/// Extra intrinsic padding baked into control leaves, matching
+/// how the renderer paints them (label centred in the rect,
+/// input text inset 6px). Heights: line height + 16 = 36, the
+/// height demo trees already request explicitly.
+const BUTTON_PAD_X: f32 = 24.0;
+const BUTTON_PAD_Y: f32 = 16.0;
+const INPUT_PAD_X: f32 = 12.0;
+const INPUT_PAD_Y: f32 = 16.0;
 
 /// Layout a tree within a logical-pixel viewport.
 ///
-/// The root is constrained to the viewport, with its own explicit/min/max
-/// sizing applied. Nodes are emitted in preorder. Invalid viewport values are
-/// treated as zero to keep layout deterministic and avoid propagating NaNs.
+/// The root is constrained to the viewport, with its own
+/// explicit/min/max sizing applied. Nodes are emitted in
+/// preorder. Invalid viewport values are treated as zero to
+/// keep layout deterministic and avoid propagating NaNs.
 pub fn layout(root: &Node, width: f32, height: f32) -> Vec<LaidOut> {
-    let viewport = Size { width: sane(width), height: sane(height) };
-    let root_size = resolve_size(root, viewport, measure(root, viewport));
-    let root_rect = Rect { x: 0.0, y: 0.0, width: root_size.width.min(viewport.width), height: root_size.height.min(viewport.height) };
-    let mut out = Vec::new();
-    place(root, root_rect, &mut out);
-    out
+    let viewport = Size {
+        width: sane(width),
+        height: sane(height),
+    };
+    match try_layout(root, viewport) {
+        Some(out) => out,
+        None => zero_fallback(root),
+    }
 }
 
-fn sane(v: f32) -> f32 { if v.is_finite() && v >= 0.0 { v } else { 0.0 } }
+fn sane(v: f32) -> f32 {
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
 fn clamp(v: f32, min: Option<f32>, max: Option<f32>) -> f32 {
     let lo = min.map(sane).unwrap_or(0.0);
     let hi = max.map(sane).unwrap_or(f32::MAX).max(lo);
     sane(v).max(lo).min(hi)
 }
+
 fn resolve_length(length: Length, available: f32, intrinsic: f32) -> f32 {
     match length {
         Length::Auto => intrinsic,
@@ -50,177 +116,491 @@ fn resolve_length(length: Length, available: f32, intrinsic: f32) -> f32 {
         Length::Fill => available,
     }
 }
-fn inner(parent: Size, node: &Node) -> Size {
-    Size {
-        width: (parent.width - node.layout.padding.left - node.layout.padding.right).max(0.0),
-        height: (parent.height - node.layout.padding.top - node.layout.padding.bottom).max(0.0),
+
+/// Every node at the origin with zero size. Used only if Taffy
+/// rejects the tree; keeps the shell alive on hostile input.
+fn zero_fallback(root: &Node) -> Vec<LaidOut> {
+    let mut out = Vec::new();
+    collect_zero(root, &mut out);
+    out
+}
+
+fn collect_zero(node: &Node, out: &mut Vec<LaidOut>) {
+    out.push(LaidOut {
+        node_id: node.id,
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    });
+    for child in &node.children {
+        collect_zero(child, out);
     }
 }
-fn measure(node: &Node, available: Size) -> Size {
-    let content_available = inner(available, node);
-    let gap = node.layout.gap;
-    // Resolve each child's explicit sizing too: an Auto parent must
-    // account for a child's Px/Percent/Fill size, not just its
-    // intrinsic size, or fixed-size leaves collapse the parent to 0.
-    let child_sizes: Vec<Size> = node.children.iter().map(|child| resolve_size(child, content_available, measure(child, content_available))).collect();
-    let content = match node.layout.kind {
-        LayoutKind::Row => Size {
-            width: child_sizes.iter().map(|s| s.width).sum::<f32>() + gap * child_sizes.len().saturating_sub(1) as f32,
-            height: child_sizes.iter().map(|s| s.height).fold(0.0, f32::max),
+
+fn dimension(length: Length) -> Dimension {
+    match length {
+        Length::Auto => Dimension::auto(),
+        Length::Px(v) => Dimension::length(sane(v)),
+        // Protocol validates Percent to 0..=100; clamp anyway so
+        // an unvalidated tree cannot produce absurd geometry.
+        Length::Percent(v) => Dimension::percent((sane(v) / 100.0).min(1.0)),
+        Length::Fill => Dimension::percent(1.0),
+    }
+}
+
+fn min_max(value: Option<f32>) -> LengthPercentageAuto {
+    match value {
+        Some(v) => LengthPercentageAuto::length(sane(v)),
+        None => LengthPercentageAuto::auto(),
+    }
+}
+
+fn align_items(align: Align) -> AlignItems {
+    match align {
+        Align::Start => AlignItems::START,
+        Align::Center => AlignItems::CENTER,
+        Align::End => AlignItems::END,
+        Align::Stretch => AlignItems::STRETCH,
+    }
+}
+
+fn justify_content(justify: Justify) -> JustifyContent {
+    match justify {
+        Justify::Start => JustifyContent::START,
+        Justify::Center => JustifyContent::CENTER,
+        Justify::End => JustifyContent::END,
+        Justify::SpaceBetween => JustifyContent::SPACE_BETWEEN,
+        Justify::SpaceAround => JustifyContent::SPACE_AROUND,
+    }
+}
+
+fn taffy_style(node: &Node, parent_is_stack: bool) -> Style {
+    let l = &node.layout;
+    let mut style = Style {
+        box_sizing: BoxSizing::BorderBox,
+        size: Size {
+            width: dimension(l.width),
+            height: dimension(l.height),
         },
-        LayoutKind::Column => Size {
-            width: child_sizes.iter().map(|s| s.width).fold(0.0, f32::max),
-            height: child_sizes.iter().map(|s| s.height).sum::<f32>() + gap * child_sizes.len().saturating_sub(1) as f32,
+        min_size: Size {
+            width: min_max(l.min_width),
+            height: min_max(l.min_height),
         },
-        LayoutKind::Stack | LayoutKind::Grid => Size {
-            width: child_sizes.iter().map(|s| s.width).fold(0.0, f32::max),
-            height: child_sizes.iter().map(|s| s.height).fold(0.0, f32::max),
+        max_size: Size {
+            width: min_max(l.max_width),
+            height: min_max(l.max_height),
         },
+        padding: Rect {
+            left: LengthPercentage::length(sane(l.padding.left)),
+            right: LengthPercentage::length(sane(l.padding.right)),
+            top: LengthPercentage::length(sane(l.padding.top)),
+            bottom: LengthPercentage::length(sane(l.padding.bottom)),
+        },
+        gap: Size {
+            width: LengthPercentage::length(sane(l.gap)),
+            height: LengthPercentage::length(sane(l.gap)),
+        },
+        align_items: align_items(l.align),
+        justify_content: justify_content(l.justify),
+        flex_grow: sane(l.grow),
+        flex_shrink: sane(l.shrink),
+        ..Style::default()
     };
-    let intrinsic = if node.kind == NodeKind::Text {
-        // Aligned with the renderer's bitmap font: 6 dots per glyph
-        // at 2.0 logical px per dot = 12 logical px per character,
-        // 20 px line height. (Was 8 px/char, which under-measured
-        // every Text node by a third; real shaping comes later.)
-        Size { width: node.text.chars().count() as f32 * 12.0, height: if node.text.is_empty() { 0.0 } else { 20.0 } }
-    } else if node.children.is_empty() {
-        Size { width: 0.0, height: 0.0 }
-    } else { content };
-    Size {
-        width: intrinsic.width + node.layout.padding.left + node.layout.padding.right,
-        height: intrinsic.height + node.layout.padding.top + node.layout.padding.bottom,
-    }
-}
-fn resolve_size(node: &Node, available: Size, intrinsic: Size) -> Size {
-    Size {
-        width: clamp(resolve_length(node.layout.width, available.width, intrinsic.width), node.layout.min_width, node.layout.max_width),
-        height: clamp(resolve_length(node.layout.height, available.height, intrinsic.height), node.layout.min_height, node.layout.max_height),
-    }
-}
-fn place(node: &Node, rect: Rect, out: &mut Vec<LaidOut>) {
-    out.push(LaidOut { node_id: node.id, x: rect.x, y: rect.y, width: rect.width, height: rect.height });
-    if node.children.is_empty() { return; }
-    let pad = node.layout.padding;
-    let content = Rect {
-        x: rect.x + pad.left, y: rect.y + pad.top,
-        width: (rect.width - pad.left - pad.right).max(0.0),
-        height: (rect.height - pad.top - pad.bottom).max(0.0),
-    };
-    let gap = node.layout.gap;
-    let measured: Vec<Size> = node.children.iter().map(|c| measure(c, Size { width: content.width, height: content.height })).collect();
-    if node.layout.kind == LayoutKind::Stack {
-        for child in &node.children {
-            let size = resolve_size(child, Size { width: content.width, height: content.height }, measure(child, Size { width: content.width, height: content.height }));
-            let width = if child.layout.width == Length::Fill || node.layout.align == Align::Stretch { content.width } else { size.width.min(content.width) };
-            let height = if child.layout.height == Length::Fill || node.layout.align == Align::Stretch { content.height } else { size.height.min(content.height) };
-            let x = match node.layout.align { Align::Center => content.x + (content.width-width)/2.0, Align::End => content.x+content.width-width, _ => content.x };
-            let y = match node.layout.align { Align::Center => content.y + (content.height-height)/2.0, Align::End => content.y+content.height-height, _ => content.y };
-            place(child, Rect { x, y, width, height }, out);
+    match l.kind {
+        LayoutKind::Row => {
+            style.display = Display::Flex;
+            style.flex_direction = FlexDirection::Row;
         }
-        return;
+        LayoutKind::Column => {
+            style.display = Display::Flex;
+            style.flex_direction = FlexDirection::Column;
+        }
+        LayoutKind::Stack => {
+            // Overlay via a single implicit grid cell: every
+            // child is placed at (1,1) below, so the cell sizes
+            // to the largest child and children paint on top of
+            // each other in tree order, as before.
+            style.display = Display::Grid;
+            // Old Stack aligned children on both axes with the
+            // single `align` field; grid needs justify_items
+            // for the inline axis.
+            style.justify_items = align_items(l.align);
+        }
+        LayoutKind::Grid => {
+            // Protocol v1 carries no grid track definitions, so
+            // there is nothing faithful to map to CSS grid yet.
+            // Keep the old behaviour (horizontal flow) but let
+            // Taffy wrap lines instead of overflowing silently.
+            style.display = Display::Flex;
+            style.flex_direction = FlexDirection::Row;
+            style.flex_wrap = FlexWrap::Wrap;
+        }
     }
-    let main_axis = match node.layout.kind { LayoutKind::Row => Axis::Horizontal, LayoutKind::Column => Axis::Vertical, LayoutKind::Grid => Axis::Horizontal, _ => node.layout.axis };
-    let main_available = if main_axis == Axis::Horizontal { content.width } else { content.height };
-    let base_sum = measured.iter().map(|s| if main_axis == Axis::Horizontal { s.width } else { s.height }).sum::<f32>() + gap * node.children.len().saturating_sub(1) as f32;
-    let free = (main_available - base_sum).max(0.0);
-    let grow_sum = node.children.iter().map(|c| c.layout.grow).sum::<f32>();
-    let justify_offset = match node.layout.justify {
-        Justify::Start => 0.0,
-        Justify::Center => (main_available - base_sum).max(0.0) / 2.0,
-        Justify::End => (main_available - base_sum).max(0.0),
-        _ => 0.0,
-    };
-    let extra_gap = match node.layout.justify {
-        Justify::SpaceBetween if node.children.len() > 1 => free / (node.children.len() - 1) as f32,
-        Justify::SpaceAround if !node.children.is_empty() => free / node.children.len() as f32,
-        _ => 0.0,
-    };
-    let mut cursor = if node.layout.justify == Justify::SpaceAround { extra_gap / 2.0 } else { justify_offset };
-    for (i, child) in node.children.iter().enumerate() {
-        let child_intrinsic = measured[i];
-        let child_available = Size { width: content.width, height: content.height };
-        let child_size = resolve_size(child, child_available, child_intrinsic);
-        let grow_extra = if grow_sum > 0.0 { free * child.layout.grow / grow_sum } else { 0.0 };
-        let main_size = (if main_axis == Axis::Horizontal { child_size.width } else { child_size.height }) + grow_extra;
-        let cross_available = if main_axis == Axis::Horizontal { content.height } else { content.width };
-        let cross_intrinsic = if main_axis == Axis::Horizontal { child_size.height } else { child_size.width };
-        let cross_size = if node.layout.align == Align::Stretch {
-            cross_available
-        } else { cross_intrinsic.min(cross_available) };
-        let (x, y, width, height) = if main_axis == Axis::Horizontal {
-            let y = match node.layout.align { Align::Center => content.y + (content.height-cross_size)/2.0, Align::End => content.y+content.height-cross_size, _ => content.y };
-            (content.x + cursor, y, main_size.min(content.width), cross_size)
-        } else {
-            let x = match node.layout.align { Align::Center => content.x + (content.width-cross_size)/2.0, Align::End => content.x+content.width-cross_size, _ => content.x };
-            (x, content.y + cursor, cross_size, main_size.min(content.height))
+    if parent_is_stack {
+        style.grid_row = Line {
+            start: line(1),
+            end: span(1),
         };
-        place(child, Rect { x, y, width, height }, out);
-        cursor += main_size + gap + extra_gap;
+        style.grid_column = Line {
+            start: line(1),
+            end: span(1),
+        };
     }
+    style
+}
+
+fn leaf_context(node: &Node) -> NodeContext {
+    match node.kind {
+        NodeKind::Text => NodeContext::Text(node.text.clone()),
+        NodeKind::Button => NodeContext::Button(node.text.clone()),
+        NodeKind::Input => {
+            let shown = match node.props.value.as_deref() {
+                Some(v) if !v.is_empty() => v,
+                _ => node.props.placeholder.as_deref().unwrap_or(""),
+            };
+            NodeContext::Input(shown.to_string())
+        }
+        _ => NodeContext::Empty,
+    }
+}
+
+fn build_tree(
+    tree: &mut TaffyTree<NodeContext>,
+    node: &Node,
+    parent_is_stack: bool,
+) -> Option<NodeId> {
+    let style = taffy_style(node, parent_is_stack);
+    if node.children.is_empty() {
+        tree.new_leaf_with_context(style, leaf_context(node)).ok()
+    } else {
+        let is_stack = node.layout.kind == LayoutKind::Stack;
+        let mut child_ids = Vec::with_capacity(node.children.len());
+        for child in &node.children {
+            child_ids.push(build_tree(tree, child, is_stack)?);
+        }
+        tree.new_with_children(style, &child_ids).ok()
+    }
+}
+
+fn measure_leaf(
+    input: LayoutInput,
+    _node_id: NodeId,
+    context: Option<&mut NodeContext>,
+    style: &Style,
+) -> LayoutOutput {
+    // Taffy calls this INSTEAD of its own leaf layout, so style
+    // sizing (Px/Percent/min/max/padding) must be applied by
+    // wrapping `compute_leaf_layout` and supplying only the
+    // intrinsic content size from cosmic-text. Returning a bare
+    // size here would silently ignore every explicit Px size.
+    let (text, pad_x, pad_y) = match context {
+        Some(NodeContext::Text(t)) => (Some(t.clone()), 0.0, 0.0),
+        Some(NodeContext::Button(t)) => (Some(t.clone()), BUTTON_PAD_X, BUTTON_PAD_Y),
+        Some(NodeContext::Input(t)) => (Some(t.clone()), INPUT_PAD_X, INPUT_PAD_Y),
+        _ => (None, 0.0, 0.0),
+    };
+    taffy::compute_leaf_layout(
+        input,
+        style,
+        |_, _| 0.0,
+        |known, available| {
+            let Some(t) = &text else {
+                return Size::ZERO;
+            };
+            // `available` is content-box (protocol padding already
+            // subtracted by Taffy); `known` is border-box. Prefer
+            // the definite available width for wrapping.
+            let avail_w = match available.width {
+                AvailableSpace::Definite(w) => Some(w),
+                _ => None,
+            };
+            let max_text_w = avail_w.or(known.width).map(|w| (w - pad_x).max(0.0));
+            let (tw, th) = text::measure_text_wrapped(t, max_text_w);
+            Size {
+                width: tw + pad_x,
+                height: th + pad_y,
+            }
+        },
+    )
+}
+
+fn try_layout(root: &Node, viewport: Size<f32>) -> Option<Vec<LaidOut>> {
+    let mut tree: TaffyTree<NodeContext> = TaffyTree::new();
+    // Keep float geometry like the old engine; Taffy's default
+    // pixel rounding would change every rect by <1px for no
+    // benefit at this stage (the renderer rounds at paint).
+    tree.disable_rounding();
+    let root_id = build_tree(&mut tree, root, false)?;
+
+    // Pass 1: intrinsic root size at max-content. Only needed
+    // when an axis is Auto — Px/Percent/Fill resolve against
+    // the viewport without it, and skipping the pass halves
+    // text shaping for the common Fill-root case.
+    let needs_intrinsic = root.layout.width == Length::Auto || root.layout.height == Length::Auto;
+    let intrinsic = if needs_intrinsic {
+        tree.compute_layout_with_measure(
+            root_id,
+            Size {
+                width: AvailableSpace::MaxContent,
+                height: AvailableSpace::MaxContent,
+            },
+            measure_leaf,
+        )
+        .ok()?;
+        tree.layout(root_id).ok()?.size
+    } else {
+        Size::ZERO
+    };
+
+    // Resolve the root's own Length against the viewport, then
+    // clamp into it — the old engine's root contract.
+    let root_w = clamp(
+        resolve_length(root.layout.width, viewport.width, intrinsic.width),
+        root.layout.min_width,
+        root.layout.max_width,
+    )
+    .min(viewport.width);
+    let root_h = clamp(
+        resolve_length(root.layout.height, viewport.height, intrinsic.height),
+        root.layout.min_height,
+        root.layout.max_height,
+    )
+    .min(viewport.height);
+
+    // Pass 2: definite root size, full layout.
+    let mut root_style = taffy_style(root, false);
+    root_style.size = Size {
+        width: Dimension::length(root_w),
+        height: Dimension::length(root_h),
+    };
+    tree.set_style(root_id, root_style).ok()?;
+    tree.compute_layout_with_measure(
+        root_id,
+        Size {
+            width: AvailableSpace::Definite(viewport.width),
+            height: AvailableSpace::Definite(viewport.height),
+        },
+        measure_leaf,
+    )
+    .ok()?;
+
+    let mut out = Vec::new();
+    collect(&tree, root, root_id, 0.0, 0.0, &mut out)?;
+    Some(out)
+}
+
+fn collect(
+    tree: &TaffyTree<NodeContext>,
+    node: &Node,
+    taffy_id: NodeId,
+    parent_x: f32,
+    parent_y: f32,
+    out: &mut Vec<LaidOut>,
+) -> Option<()> {
+    let laid = tree.layout(taffy_id).ok()?;
+    let x = parent_x + laid.location.x;
+    let y = parent_y + laid.location.y;
+    out.push(LaidOut {
+        node_id: node.id,
+        x,
+        y,
+        width: laid.size.width,
+        height: laid.size.height,
+    });
+    let child_ids = tree.children(taffy_id).ok()?;
+    if child_ids.len() != node.children.len() {
+        return None;
+    }
+    for (child, child_id) in node.children.iter().zip(child_ids.iter()) {
+        collect(tree, child, *child_id, x, y, out)?;
+    }
+    Some(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mugen_protocol::{Layout, Insets};
+    use mugen_protocol::{Insets, Layout};
 
     fn node(id: u64, kind: LayoutKind, children: Vec<Node>) -> Node {
         let mut n = Node::new(id, NodeKind::Box);
-        n.layout = Layout { kind, axis: Axis::Vertical, align: Align::Start, justify: Justify::Start,
-            gap: 0.0, padding: Insets::ZERO, width: Length::Auto, height: Length::Auto,
-            min_width: None, min_height: None, max_width: None, max_height: None, grow: 0.0, shrink: 1.0 };
+        n.layout = Layout {
+            kind,
+            axis: mugen_protocol::Axis::Vertical,
+            align: Align::Start,
+            justify: Justify::Start,
+            gap: 0.0,
+            padding: Insets::ZERO,
+            width: Length::Auto,
+            height: Length::Auto,
+            min_width: None,
+            min_height: None,
+            max_width: None,
+            max_height: None,
+            grow: 0.0,
+            shrink: 1.0,
+        };
         n.children = children;
         n
     }
-    fn get(items: &[LaidOut], id: u64) -> LaidOut { *items.iter().find(|x| x.node_id == id).unwrap() }
+    fn get(items: &[LaidOut], id: u64) -> LaidOut {
+        *items.iter().find(|x| x.node_id == id).unwrap()
+    }
 
-    #[test] fn row_places_children_sequentially() {
-        let root = node(1, LayoutKind::Row, vec![Node::text(2,"ab"), Node::text(3,"abc")]);
+    // CHANGED (taffy-cosmic-text spike): the old test asserted
+    // exact 8px/char widths ("ab" = 16.0). Real shaping has no
+    // fixed per-char width, so this now asserts the invariants
+    // that actually matter: sequential placement with no gap,
+    // monotonic widths, and the shared 20px line height.
+    #[test]
+    fn row_places_children_sequentially() {
+        let root = node(
+            1,
+            LayoutKind::Row,
+            vec![Node::text(2, "ab"), Node::text(3, "abc")],
+        );
         let result = layout(&root, 100.0, 40.0);
-        assert_eq!(get(&result,2).x, 0.0);
-        assert_eq!(get(&result,2).width, 24.0);
-        assert_eq!(get(&result,3).x, 24.0);
+        assert_eq!(get(&result, 2).x, 0.0);
+        assert!(get(&result, 2).width > 0.0);
+        assert_eq!(get(&result, 3).x, get(&result, 2).width);
+        assert!(get(&result, 3).width > get(&result, 2).width);
+        assert_eq!(get(&result, 2).height, TEXT_LINE_HEIGHT);
     }
-    #[test] fn text_width_is_twelve_px_per_char() {
-        // Must match the renderer's bitmap font advance (6 dots x
-        // 2.0 logical px). A regression to 8 px/char clips text.
-        let root = node(1, LayoutKind::Column, vec![Node::text(2,"hello"), Node::text(3,"")]);
-        let result = layout(&root, 200.0, 100.0);
-        assert_eq!(get(&result,2).width, 5.0 * 12.0);
-        assert_eq!(get(&result,3).width, 0.0);
-        assert_eq!(get(&result,3).height, 0.0);
+
+    // Unchanged expectations: line height stayed 20px by design,
+    // so gap/padding arithmetic is identical to the old engine.
+    #[test]
+    fn column_respects_gap_and_padding() {
+        let mut root = node(
+            1,
+            LayoutKind::Column,
+            vec![Node::text(2, "a"), Node::text(3, "b")],
+        );
+        root.layout.gap = 5.0;
+        root.layout.padding = Insets {
+            top: 3.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 4.0,
+        };
+        let result = layout(&root, 100.0, 100.0);
+        assert_eq!(get(&result, 2).x, 4.0);
+        assert_eq!(get(&result, 2).y, 3.0);
+        assert_eq!(get(&result, 3).y, 28.0);
     }
-    #[test] fn column_respects_gap_and_padding() {
-        let mut root = node(1, LayoutKind::Column, vec![Node::text(2,"a"),Node::text(3,"b")]);
-        root.layout.gap=5.0;
-        root.layout.padding=Insets{top:3.0,right:0.0,bottom:0.0,left:4.0};
-        let result=layout(&root,100.0,100.0);
-        assert_eq!(get(&result,2).x,4.0);
-        assert_eq!(get(&result,2).y,3.0);
-        assert_eq!(get(&result,3).y,28.0);
+
+    #[test]
+    fn stack_overlays_children() {
+        let root = node(
+            1,
+            LayoutKind::Stack,
+            vec![Node::text(2, "a"), Node::text(3, "b")],
+        );
+        let result = layout(&root, 100.0, 40.0);
+        assert_eq!(get(&result, 2).x, get(&result, 3).x);
+        assert_eq!(get(&result, 2).y, get(&result, 3).y);
     }
-    #[test] fn stack_overlays_children() {
-        let root=node(1,LayoutKind::Stack,vec![Node::text(2,"a"),Node::text(3,"b")]);
-        let result=layout(&root,100.0,40.0);
-        assert_eq!(get(&result,2).x,get(&result,3).x);
-        assert_eq!(get(&result,2).y,get(&result,3).y);
-    }
-    #[test] fn auto_parent_sizes_to_fixed_child() {
+
+    #[test]
+    fn auto_parent_sizes_to_fixed_child() {
         let mut child = Node::new(2, NodeKind::Input);
         child.layout.width = Length::Px(160.0);
         child.layout.height = Length::Px(32.0);
         let root = node(1, LayoutKind::Column, vec![child]);
         let result = layout(&root, 200.0, 100.0);
-        assert_eq!(get(&result,1).width, 160.0);
-        assert_eq!(get(&result,1).height, 32.0);
-        assert_eq!(get(&result,2).width, 160.0);
-        assert_eq!(get(&result,2).height, 32.0);
+        assert_eq!(get(&result, 1).width, 160.0);
+        assert_eq!(get(&result, 1).height, 32.0);
+        assert_eq!(get(&result, 2).width, 160.0);
+        assert_eq!(get(&result, 2).height, 32.0);
     }
-    #[test] fn invalid_viewport_is_sanitized() {
-        let root=Node::new(1,NodeKind::Box);
-        let result=layout(&root,f32::NAN,-10.0);
-        assert_eq!(result[0].width,0.0);
-        assert_eq!(result[0].height,0.0);
+
+    #[test]
+    fn invalid_viewport_is_sanitized() {
+        let root = Node::new(1, NodeKind::Box);
+        let result = layout(&root, f32::NAN, -10.0);
+        assert_eq!(result[0].width, 0.0);
+        assert_eq!(result[0].height, 0.0);
+    }
+
+    // NEW: the old engine never wrapped text (single line,
+    // overflow). Cosmic-text wrapping under a definite width is
+    // intentional new behaviour.
+    #[test]
+    fn long_text_wraps_in_narrow_column() {
+        let mut root = node(
+            1,
+            LayoutKind::Column,
+            vec![Node::text(
+                2,
+                "Ship Mugen v0.1 with a really nice web app rendered inside it",
+            )],
+        );
+        root.layout.width = Length::Px(90.0);
+        let result = layout(&root, 200.0, 400.0);
+        let text = get(&result, 2);
+        assert!(text.width <= 90.0, "width={}", text.width);
+        assert!(text.height > TEXT_LINE_HEIGHT, "height={}", text.height);
+    }
+
+    // NEW: buttons previously measured 0 wide when Auto (leaf
+    // intrinsic was 0x0) and only worked via explicit sizes or
+    // grow. They now size to their shaped label plus padding.
+    #[test]
+    fn auto_button_sizes_to_label() {
+        let mut btn = Node::new(2, NodeKind::Button);
+        btn.text = "Add".to_string();
+        let root = node(1, LayoutKind::Row, vec![btn]);
+        let result = layout(&root, 300.0, 100.0);
+        let (label_w, _) = measure_text("Add");
+        let laid = get(&result, 2);
+        assert!(
+            laid.width >= label_w,
+            "width={} label={label_w}",
+            laid.width
+        );
+        assert_eq!(laid.height, TEXT_LINE_HEIGHT + BUTTON_PAD_Y);
+    }
+
+    #[test]
+    fn grow_splits_free_space() {
+        let mut a = Node::new(2, NodeKind::Box);
+        a.layout.grow = 1.0;
+        a.layout.height = Length::Px(40.0);
+        let mut b = Node::new(3, NodeKind::Box);
+        b.layout.grow = 1.0;
+        b.layout.height = Length::Px(40.0);
+        let mut root = node(1, LayoutKind::Row, vec![a, b]);
+        root.layout.width = Length::Fill;
+        root.layout.height = Length::Fill;
+        let result = layout(&root, 200.0, 100.0);
+        assert_eq!(get(&result, 2).width, 100.0);
+        assert_eq!(get(&result, 3).width, 100.0);
+        assert_eq!(get(&result, 3).x, 100.0);
+    }
+
+    #[test]
+    fn percent_width_resolves_against_parent() {
+        let mut child = Node::new(2, NodeKind::Box);
+        child.layout.width = Length::Percent(50.0);
+        child.layout.height = Length::Px(10.0);
+        let mut root = node(1, LayoutKind::Column, vec![child]);
+        root.layout.width = Length::Fill;
+        root.layout.height = Length::Fill;
+        root.layout.align = Align::Start;
+        let result = layout(&root, 200.0, 100.0);
+        assert_eq!(get(&result, 2).width, 100.0);
+    }
+
+    #[test]
+    fn measured_text_fits_its_rect() {
+        // The core 8-vs-12 regression test: the rect layout
+        // assigns a Text node must be at least as wide as the
+        // shaped text the renderer will paint into it.
+        let label = "Water the plants";
+        let root = node(1, LayoutKind::Row, vec![Node::text(2, label)]);
+        let result = layout(&root, 400.0, 100.0);
+        let (text_w, _) = measure_text(label);
+        assert!(get(&result, 2).width >= text_w);
     }
 }
-

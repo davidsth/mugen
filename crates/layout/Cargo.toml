@@ -3,7 +3,9 @@ name = "mugen-layout"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Mugen constraint layout (Step 3 placeholder)."
+description = "Mugen layout: Taffy-backed flex/grid layout with cosmic-text measurement (spike/taffy-cosmic-text)."
 
 [dependencies]
 mugen-protocol = { path = "../protocol" }
+taffy = "0.16"
+cosmic-text = "0.19"
