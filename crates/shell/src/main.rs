@@ -161,7 +161,7 @@ fn demo_tree(kind: Kind, endpoint: Option<&str>) -> Node {
             let mut input = Node::new(3, NodeKind::Input);
             input.layout.height = Length::Px(36.0);
             input.props.placeholder = Some("New task".to_string());
-            input.props.accessible_label = Some("New task name".to_string());
+            input.accessibility.name = Some("New task name".to_string());
             input.events.push(EventBinding {
                 event: EventKind::Change,
                 handler: "tasks.draft".to_string(),
