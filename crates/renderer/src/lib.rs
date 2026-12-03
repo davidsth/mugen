@@ -459,8 +459,8 @@ fn paint_node(
                 clip_ref,
             );
             let alt = node
-                .props
-                .accessible_label
+                .accessibility
+                .name
                 .as_deref()
                 .unwrap_or(node.text.as_str());
             if !alt.is_empty() {
@@ -584,8 +584,8 @@ pub fn accessibility_tree(root: &Node) -> Vec<A11yNode> {
 
 fn collect_a11y(node: &Node, out: &mut Vec<A11yNode>) {
     let label = node
-        .props
-        .accessible_label
+        .accessibility
+        .name
         .clone()
         .unwrap_or_else(|| node.text.clone());
     let (role, label) = match node.kind {
