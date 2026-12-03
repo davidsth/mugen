@@ -49,6 +49,36 @@ Handlers are symbolic names such as `tasks.add`, never code, expressions, or arb
 
 The current protocol crate validates message shape and resource bounds. Full patch application and graph/reference validation belong in the tree-store implementation and are not claimed complete by this milestone.
 
+## Data model and bindings (A2UI-inspired, additive)
+
+Inspired by Google A2UI's separate data model (see
+`docs/a2ui-learnings.md` for the adopt/adapt/reject analysis).
+Additive and backward-compatible: apps that never bind render
+exactly as before.
+
+- `Snapshot` may carry `data`: a typed data-model value
+  (`Null | Bool | Number | Text | Array | Object`). `None` means no
+  data channel.
+- `Props.bind` is an RFC 6901 JSON Pointer (e.g. `/status`,
+  `/tasks/0/title`) into the data model. On a Text node the shell
+  displays the bound scalar instead of the inline `text`; on an
+  Input it seeds `value`. A missing path or non-scalar value keeps
+  the inline text (progressive rendering — the value may arrive
+  later). Bindings resolve locally in the shell; the app remains
+  authoritative for the data.
+- `DataUpdate { path, value }` (server → shell) sets one value at a
+  JSON Pointer path; `Null` deletes the key; `""`/`"/"` replaces the
+  whole model. Application is atomic (validate → clone → apply →
+  validate → swap) and does **not** change the tree version — pure
+  value changes repaint without a Patch. Invalid paths are rejected
+  with the last good model kept on screen.
+- Bounds: pointer ≤ 512 bytes, ≤ 32 segments, `~` only as `~0`/`~1`;
+  data depth ≤ 32, ≤ 10,000 values, text ≤ 100,000 bytes, finite
+  numbers, unique object keys.
+- Not included (deliberately): function calls (`@call`), string
+  interpolation, two-way input write-back, list templates. Those are
+  circle-back items in `docs/a2ui-learnings.md`, not v1 scope.
+
 ## Limits and validation
 
 The Rust boundary validates before layout or rendering:
@@ -84,12 +114,12 @@ Accessibility is a core product requirement and a release-blocking acceptance cr
 
 The shell (`crates/shell/src/wire.rs`) and the Crystal demo app serialize the typed model as JSON so messages can be inspected with curl and in logs. This is a development encoding, not the production binary codec.
 
-- Every message is an object with a `"type"` field: `Hello`, `Welcome`, `Snapshot`, `Patch`, `Event`, `ResyncRequest`, `EventAck`, `EventError`, `Ping`, `Pong`.
+- Every message is an object with a `"type"` field: `Hello`, `Welcome`, `Snapshot`, `Patch`, `DataUpdate`, `Event`, `ResyncRequest`, `EventAck`, `EventError`, `Ping`, `Pong`. `Snapshot` may include `"data": {…}`; `DataUpdate` is `{"type":"DataUpdate","path":"/status","value":<any>}` (`null` deletes). Node `props` may include `"bind": "/status"`.
 - Field names are snake_case mirrors of the Rust types. Enums are strings (e.g. `"kind": "Button"`, `"event": "Click"`). `Length` is `"Auto"`, `"Fill"`, `{"Px": 120.0}`, or `{"Percent": 50.0}`. `Color` is `{"r":…,"g":…,"b":…,"a":…}`. `Event` values are tagged: `{"kind":"None"}` / `{"kind":"Text","value":"…"}` / etc.
 - Node sub-objects (`layout`, `style`, `props`, `accessibility`) may be omitted; missing fields take protocol defaults. Decoders must reject malformed input without panicking and cap message size (shell: 4 MiB).
 - Patch application (shell `tree_store`): `base_version` must equal the current tree version; upserts replace a node in place (root id replaces the root; a new id is appended as a child of the root), deletes remove subtrees, moves reparent. Application is atomic — validate, apply to a clone, validate the result, swap only on success. On a version gap or invalid patch the shell keeps the last good tree and sends `ResyncRequest`.
 - Reconnect: the first `Snapshot` on a new connection always replaces the tree after validation, even at a lower version (a restarted server resets its version). This is the interim hot-reload story.
-- Golden vectors: `docs/golden/*.json` (Hello, Welcome, demo Snapshot, toggle Patch, click Event, ResyncRequest) are the shared Rust↔Crystal reference. Rust tests decode each into protocol types and re-encode client messages equivalently; the Crystal demo emits/accepts the same shapes. Change the wire format only by changing the goldens and both implementations together.
+- Golden vectors: `docs/golden/*.json` (Hello, Welcome, demo Snapshot, toggle Patch, click Event, ResyncRequest, DataUpdate) are the shared Rust↔Crystal reference. Rust tests decode each into protocol types and re-encode client messages equivalently; the Crystal demo emits/accepts the same shapes. Change the wire format only by changing the goldens and both implementations together.
 
 ## Explicit non-goals for v0.2
 
