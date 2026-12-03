@@ -33,9 +33,9 @@ User input is handled locally for immediate feedback, then sent as a typed event
 | Rust workspace and desktop shell | Initial implementation |
 | Typed protocol v1 and validation | Draft implemented |
 | Typed layout engine | Initial Row/Column/Stack pass; Grid and sizing remain incomplete ([details](docs/layout-engine.md)) |
-| Renderer | Placeholder; not yet connected to layout |
+| Renderer | Initial softbuffer paint of laid-out trees (bitmap text placeholder); wgpu not implemented |
 | WebSocket app connection | Not implemented |
-| Live native UI rendering | Not implemented |
+| Live native UI rendering | Built-in demo trees render through layout + renderer; live app data not implemented |
 | Crystal SDK | Specification only |
 | Native accessibility bridge | Specification only |
 

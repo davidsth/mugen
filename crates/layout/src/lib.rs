@@ -59,7 +59,10 @@ fn inner(parent: Size, node: &Node) -> Size {
 fn measure(node: &Node, available: Size) -> Size {
     let content_available = inner(available, node);
     let gap = node.layout.gap;
-    let child_sizes: Vec<Size> = node.children.iter().map(|child| measure(child, content_available)).collect();
+    // Resolve each child's explicit sizing too: an Auto parent must
+    // account for a child's Px/Percent/Fill size, not just its
+    // intrinsic size, or fixed-size leaves collapse the parent to 0.
+    let child_sizes: Vec<Size> = node.children.iter().map(|child| resolve_size(child, content_available, measure(child, content_available))).collect();
     let content = match node.layout.kind {
         LayoutKind::Row => Size {
             width: child_sizes.iter().map(|s| s.width).sum::<f32>() + gap * child_sizes.len().saturating_sub(1) as f32,
@@ -189,6 +192,17 @@ mod tests {
         let result=layout(&root,100.0,40.0);
         assert_eq!(get(&result,2).x,get(&result,3).x);
         assert_eq!(get(&result,2).y,get(&result,3).y);
+    }
+    #[test] fn auto_parent_sizes_to_fixed_child() {
+        let mut child = Node::new(2, NodeKind::Input);
+        child.layout.width = Length::Px(160.0);
+        child.layout.height = Length::Px(32.0);
+        let root = node(1, LayoutKind::Column, vec![child]);
+        let result = layout(&root, 200.0, 100.0);
+        assert_eq!(get(&result,1).width, 160.0);
+        assert_eq!(get(&result,1).height, 32.0);
+        assert_eq!(get(&result,2).width, 160.0);
+        assert_eq!(get(&result,2).height, 32.0);
     }
     #[test] fn invalid_viewport_is_sanitized() {
         let root=Node::new(1,NodeKind::Box);

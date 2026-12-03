@@ -92,7 +92,7 @@ User
 crates/shell     winit + softbuffer window (v0.1),
                          joined-app list, click-to-switch,
                          --app IP:port parsing
-  │  (initial layout engine exists; renderer integration is still pending)
+  │  (layout + renderer wired: built-in demo trees render; live app trees pending Step 5)
   ▼
 crates/layout            initial typed layout pass (Row/Column/Stack; Grid is incomplete)
   ▼
@@ -271,9 +271,12 @@ unless it is a general node/capability with a protocol version.
   layout pass with typed lengths, gaps, padding, alignment, basic grow/
   justify, and regression tests. Grid still falls back to horizontal
   flow; shrink, overflow, scroll-aware layout, renderer-backed text
-  metrics, and caching remain unimplemented. Layout output is not wired
-  into the shell. `mugen-renderer` remains a placeholder; wgpu painting
-  and the AccessKit bridge are not implemented.
+  metrics, and caching remain unimplemented. Layout output is wired
+  into the shell: each pane renders a built-in protocol v1 demo tree
+  through `mugen-layout` + `mugen-renderer` (softbuffer paint, bitmap
+  text placeholder, Button hit-testing, accessibility list). wgpu
+  painting and the AccessKit bridge are not implemented, and no live
+  app tree is rendered yet.
 - The shell does NOT yet fetch/render a Snapshot over WebSocket.
   A local app's pane is a placeholder layout in v0.1. The next step
   (Step 5) is to connect `ws://<ip:port>/ws` and render the Snapshot.
