@@ -14,11 +14,13 @@
 //!     List / Scroll (clip children to the scroll rect, no scrolling
 //!     interaction yet) / Stack, in tree order (parents first, so
 //!     children paint on top)
-//!   * Text with a tiny built-in 5x7 bitmap font. This is a v1
-//!     placeholder, NOT a text shaper and NOT the final text story —
-//!     cosmic-text / HarfBuzz replaces it later, per AGENTS.md.
-//!     Lowercase renders with uppercase glyphs in this font; that
-//!     limitation is documented, not hidden.
+//!   * Text shaped and rasterized with cosmic-text (HarfBuzz-class
+//!     shaping via harfrust + swash rasterization), per AGENTS.md's
+//!     "do NOT write a shaper" rule. Metrics come from
+//!     `mugen_layout::{TEXT_FONT_SIZE, TEXT_LINE_HEIGHT}` — the same
+//!     constants layout measures with — so painted text fits the
+//!     rects layout assigned. Real case, punctuation, and Unicode
+//!     all render; the old 5x7 bitmap font (uppercase only) is gone.
 //!   * Hit-testing: deepest Button whose rect contains the point.
 //!   * Accessibility list: (id, role, label) per node, ready for
 //!     accesskit wiring in the shell. Screen readers must not see a
@@ -27,12 +29,16 @@
 //! What it does NOT do yet: wgpu, texture atlas, image decoding,
 //! video, Canvas, animations, dirty-only repaint (full repaint; the
 //! LaidOut list is already shaped for dirty tracking later), border
-//! radius, opacity blending. Known metric mismatch: layout measures
-//! text at 8 logical px per character while the bitmap font draws at
-//! 12, so Row intrinsic widths under-measure text until the metrics
-//! are aligned.
+//! radius, opacity blending for boxes (text glyphs do alpha-blend),
+//! text wrapping at paint time (layout wraps and sizes the rect;
+//! paint draws the shaped lines it is given), subpixel rendering.
 
-use mugen_layout::LaidOut;
+use std::sync::{Mutex, OnceLock};
+
+use cosmic_text::{
+    Attrs, Buffer, Color as CtColor, Family, FontSystem, Metrics, Shaping, SwashCache,
+};
+use mugen_layout::{measure_text, LaidOut, TEXT_FONT_SIZE, TEXT_LINE_HEIGHT};
 use mugen_protocol::{Color, Node, NodeKind};
 
 #[derive(Debug, Clone)]
@@ -132,188 +138,113 @@ fn stroke_rect(
     fill_rect(buffer, buf_w, buf_h, x + w - t, y, t, h, colour, clip);
 }
 
-// --- Bitmap font (v1 placeholder, see header) ---
-// Each row is 5 bits, leftmost pixel = bit 4. Lowercase maps to
-// the uppercase glyph.
+// --- Text (cosmic-text) ---
+//
+// One FontSystem + SwashCache for the process, behind a Mutex.
+// `paint` is called from the shell's single UI thread today; the
+// lock keeps it sound if that changes, and a poisoned lock (prior
+// panic while shaping) degrades to "no text this frame" instead
+// of taking the window down. Shaping happens per draw call —
+// correct first, cache shaped buffers per node later.
 
-fn glyph_bits(c: char) -> [u8; 7] {
-    match c {
-        'A' | 'a' => [
-            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
-        ],
-        'B' | 'b' => [
-            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
-        ],
-        'C' | 'c' => [
-            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
-        ],
-        'D' | 'd' => [
-            0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110,
-        ],
-        'E' | 'e' => [
-            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
-        ],
-        'F' | 'f' => [
-            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
-        ],
-        'G' | 'g' => [
-            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01111,
-        ],
-        'H' | 'h' => [
-            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
-        ],
-        'I' | 'i' => [
-            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
-        ],
-        'J' | 'j' => [
-            0b00111, 0b00010, 0b00010, 0b00010, 0b00010, 0b10010, 0b01100,
-        ],
-        'K' | 'k' => [
-            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
-        ],
-        'L' | 'l' => [
-            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
-        ],
-        'M' | 'm' => [
-            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
-        ],
-        'N' | 'n' => [
-            0b10001, 0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001,
-        ],
-        'O' | 'o' => [
-            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
-        ],
-        'P' | 'p' => [
-            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
-        ],
-        'Q' | 'q' => [
-            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
-        ],
-        'R' | 'r' => [
-            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
-        ],
-        'S' | 's' => [
-            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
-        ],
-        'T' | 't' => [
-            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
-        ],
-        'U' | 'u' => [
-            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
-        ],
-        'V' | 'v' => [
-            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
-        ],
-        'W' | 'w' => [
-            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b10101, 0b01010,
-        ],
-        'X' | 'x' => [
-            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
-        ],
-        'Y' | 'y' => [
-            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
-        ],
-        'Z' | 'z' => [
-            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
-        ],
-        '0' => [
-            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
-        ],
-        '1' => [
-            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
-        ],
-        '2' => [
-            0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
-        ],
-        '3' => [
-            0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110,
-        ],
-        '4' => [
-            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
-        ],
-        '5' => [
-            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
-        ],
-        '6' => [
-            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
-        ],
-        '7' => [
-            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
-        ],
-        '8' => [
-            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
-        ],
-        '9' => [
-            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
-        ],
-        ' ' => [0, 0, 0, 0, 0, 0, 0],
-        '.' => [0, 0, 0, 0, 0, 0b01100, 0b01100],
-        ':' => [0, 0b01100, 0b01100, 0, 0b01100, 0b01100, 0],
-        '/' => [
-            0b00001, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b10000,
-        ],
-        '-' => [0, 0, 0, 0b01110, 0, 0, 0],
-        '_' => [0, 0, 0, 0, 0, 0, 0b11111],
-        '+' => [0, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0],
-        '(' => [
-            0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
-        ],
-        ')' => [
-            0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000,
-        ],
-        '?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0, 0b00100],
-        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0, 0b00100],
-        '$' => [
-            0b00100, 0b01111, 0b10100, 0b01110, 0b00101, 0b11110, 0b00100,
-        ],
-        _ => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0, 0b00100],
+struct TextPainter {
+    font_system: FontSystem,
+    cache: SwashCache,
+}
+
+fn text_painter() -> &'static Mutex<TextPainter> {
+    static PAINTER: OnceLock<Mutex<TextPainter>> = OnceLock::new();
+    PAINTER.get_or_init(|| {
+        Mutex::new(TextPainter {
+            font_system: FontSystem::new(),
+            cache: SwashCache::new(),
+        })
+    })
+}
+
+fn blend_pixel(dst: u32, src_rgb: u32, alpha: u32) -> u32 {
+    if alpha == 0 {
+        return dst;
     }
+    if alpha >= 255 {
+        return src_rgb & 0x00ff_ffff;
+    }
+    let inv = 255 - alpha;
+    let r = (((src_rgb >> 16) & 0xff) * alpha + ((dst >> 16) & 0xff) * inv) / 255;
+    let g = (((src_rgb >> 8) & 0xff) * alpha + ((dst >> 8) & 0xff) * inv) / 255;
+    let b = ((src_rgb & 0xff) * alpha + (dst & 0xff) * inv) / 255;
+    (r << 16) | (g << 8) | b
 }
 
-/// Logical dot size for body text. Protocol v1 has no text-size
-/// field yet, so all text paints at this size for now.
-const DOT_LOGICAL: f32 = 2.0;
-
-fn text_width_logical(text: &str) -> f32 {
-    text.chars().count() as f32 * 6.0 * DOT_LOGICAL
-}
-
+/// Draw `text` with its line-box top-left at physical pixel
+/// (`x_px`, `y_px`). Shaping uses the shared logical metrics;
+/// rasterization happens at `scale` so HiDPI stays crisp.
 #[allow(clippy::too_many_arguments)]
-fn draw_text_physical(
+fn draw_text(
     buffer: &mut [u32],
     buf_w: usize,
     buf_h: usize,
-    x: usize,
-    y: usize,
+    x_px: i32,
+    y_px: i32,
     text: &str,
     colour: u32,
-    dot_px: usize,
+    scale: f32,
     clip: Option<&Rect>,
 ) {
-    if dot_px == 0 {
+    if text.is_empty() || scale <= 0.0 || !scale.is_finite() {
         return;
     }
-    let mut cx = x;
-    for ch in text.chars() {
-        let bits = glyph_bits(ch);
-        for (row, bits_row) in bits.iter().enumerate() {
-            for col in 0..5 {
-                if (bits_row >> (4 - col)) & 1 == 1 {
-                    fill_rect(
-                        buffer,
-                        buf_w,
-                        buf_h,
-                        cx + col * dot_px,
-                        y + row * dot_px,
-                        dot_px,
-                        dot_px,
-                        colour,
-                        clip,
-                    );
+    let Ok(mut painter) = text_painter().lock() else {
+        return;
+    };
+    // Split the borrow: shaping needs the font system, glyph
+    // rasterization needs both the cache and the font system.
+    let TextPainter { font_system, cache } = &mut *painter;
+    let metrics = Metrics::new(TEXT_FONT_SIZE, TEXT_LINE_HEIGHT);
+    let mut shaped = Buffer::new(font_system, metrics);
+    shaped.set_text(
+        text,
+        &Attrs::new().family(Family::SansSerif),
+        Shaping::Advanced,
+        None,
+    );
+    shaped.shape_until_scroll(font_system, false);
+    let base = CtColor(colour & 0x00ff_ffff);
+    // Collect glyph placements first: `with_pixels` borrows the
+    // cache mutably while `shaped` borrows nothing of the
+    // painter, but layout_runs borrows `shaped` — collecting
+    // (cache_key, x, y) up front keeps the borrows simple.
+    let mut glyphs: Vec<(cosmic_text::CacheKey, i32, i32)> = Vec::new();
+    for run in shaped.layout_runs() {
+        for glyph in run.glyphs {
+            let physical = glyph.physical((x_px as f32, y_px as f32 + run.line_y * scale), scale);
+            glyphs.push((physical.cache_key, physical.x, physical.y));
+        }
+    }
+    for (cache_key, gx, gy) in glyphs {
+        cache.with_pixels(font_system, cache_key, base, |x, y, color| {
+            let px = gx + x;
+            let py = gy + y;
+            if px < 0 || py < 0 {
+                return;
+            }
+            let (px, py) = (px as usize, py as usize);
+            if px >= buf_w || py >= buf_h {
+                return;
+            }
+            if let Some(c) = clip {
+                if (px as f32) < c.x
+                    || (py as f32) < c.y
+                    || (px as f32) >= c.x + c.width
+                    || (py as f32) >= c.y + c.height
+                {
+                    return;
                 }
             }
-        }
-        cx += 6 * dot_px;
+            let alpha = color.0 >> 24;
+            let idx = py * buf_w + px;
+            buffer[idx] = blend_pixel(buffer[idx], color.0 & 0x00ff_ffff, alpha);
+        });
     }
 }
 
@@ -384,6 +315,7 @@ fn paint_node(
     let fg = node.style.foreground.map(colour_u32);
     let border = node.style.border.map(colour_u32);
     let border_px = phys(node.style.border_width.max(1.0), scale).max(1);
+    let line_h_px = phys(TEXT_LINE_HEIGHT, scale) as i32;
 
     match node.kind {
         NodeKind::Box | NodeKind::List | NodeKind::Scroll | NodeKind::Stack => {
@@ -413,13 +345,13 @@ fn paint_node(
                     buffer, buf_w, buf_h, px, py, pw, ph, border_px, border, clip_ref,
                 );
             }
-            // Centre the label.
-            let dot_px = phys(DOT_LOGICAL, scale).max(1);
-            let tw = phys(text_width_logical(&node.text), scale);
-            let th = phys(7.0 * DOT_LOGICAL, scale);
-            let tx = px + pw.saturating_sub(tw) / 2;
-            let ty = py + ph.saturating_sub(th) / 2;
-            draw_text_physical(
+            // Centre the label using the same measurement layout
+            // used to size the button.
+            let (tw_logical, _) = measure_text(&node.text);
+            let tw = phys(tw_logical, scale) as i32;
+            let tx = px as i32 + (pw as i32 - tw).max(0) / 2;
+            let ty = py as i32 + (ph as i32 - line_h_px).max(0) / 2;
+            draw_text(
                 buffer,
                 buf_w,
                 buf_h,
@@ -427,21 +359,20 @@ fn paint_node(
                 ty,
                 &node.text,
                 fg.unwrap_or(DEFAULT_BUTTON_TEXT),
-                dot_px,
+                scale,
                 clip_ref,
             );
         }
         NodeKind::Text => {
-            let dot_px = phys(DOT_LOGICAL, scale).max(1);
-            draw_text_physical(
+            draw_text(
                 buffer,
                 buf_w,
                 buf_h,
-                px,
-                py,
+                px as i32,
+                py as i32,
                 &node.text,
                 fg.unwrap_or(DEFAULT_TEXT),
-                dot_px,
+                scale,
                 clip_ref,
             );
         }
@@ -464,15 +395,15 @@ fn paint_node(
                 .as_deref()
                 .unwrap_or(node.text.as_str());
             if !alt.is_empty() {
-                draw_text_physical(
+                draw_text(
                     buffer,
                     buf_w,
                     buf_h,
-                    px + phys(4.0, scale),
-                    py + phys(4.0, scale),
+                    px as i32 + phys(4.0, scale) as i32,
+                    py as i32 + phys(4.0, scale) as i32,
                     alt,
                     0x374151,
-                    phys(1.0, scale).max(1),
+                    scale,
                     clip_ref,
                 );
             }
@@ -509,16 +440,16 @@ fn paint_node(
                 ),
             };
             if !shown.is_empty() {
-                let dot_px = phys(DOT_LOGICAL, scale).max(1);
-                draw_text_physical(
+                let ty = py as i32 + (ph as i32 - line_h_px).max(0) / 2;
+                draw_text(
                     buffer,
                     buf_w,
                     buf_h,
-                    px + phys(6.0, scale),
-                    py + ph.saturating_sub(phys(7.0 * DOT_LOGICAL, scale)) / 2,
+                    px as i32 + phys(6.0, scale) as i32,
+                    ty,
                     shown,
                     colour,
-                    dot_px,
+                    scale,
                     clip_ref,
                 );
             }
@@ -670,5 +601,32 @@ mod tests {
         let px = rect.x as usize;
         let py = rect.y as usize;
         assert_eq!(buf[py * 200 + px], INPUT_BORDER);
+    }
+
+    // NEW (taffy-cosmic-text spike): shaped text must actually
+    // rasterize pixels inside its layout rect — the bitmap font
+    // is gone, so this proves the cosmic-text path draws.
+    // Skipped silently if the host has no fonts (CI without
+    // fontconfig fonts), where layout falls back to estimates
+    // and paint legitimately draws nothing.
+    #[test]
+    fn paint_text_rasterizes_glyphs() {
+        let mut root = Node::new(1, NodeKind::Box);
+        root.children.push(Node::text(2, "Tasks"));
+        let laid = layout(&root, 200.0, 100.0);
+        let rect = laid.iter().find(|l| l.node_id == 2).unwrap();
+        let mut buf = vec![0xffffffu32; 200 * 100];
+        paint(&root, &laid, &mut buf, 200, 100, 0, 0, 1.0);
+        let inked = buf.iter().filter(|&&p| p != 0xffffff).count();
+        if measure_text("Tasks").0 > 0.0 && rect.width > 0.0 {
+            // Only assert when fonts exist on this host; the
+            // fallback-estimate path also returns width > 0, so
+            // check ink only if a font actually shaped (width
+            // differs from the 0.5em fallback estimate).
+            let fallback_w = 5.0 * (TEXT_FONT_SIZE * 0.5);
+            if (measure_text("Tasks").0 - fallback_w).abs() > 0.01 {
+                assert!(inked > 0, "no glyph pixels painted");
+            }
+        }
     }
 }
