@@ -178,7 +178,7 @@ impl App {
         for px in buffer.iter_mut() {
             *px = bg;
         }
-        let mut frame = Frame { pixels: &mut *buffer, width: w, height: h };
+        let mut frame = Frame { pixels: &mut buffer, width: w, height: h };
         frame.fill_rect(0, 0, sidebar_w, h, rgb(0x11, 0x18, 0x27));
 
         let icon = s(48.0);
@@ -336,7 +336,6 @@ impl App {
             }
         }
 
-        drop(frame);
         buffer.present().unwrap();
     }
 }
