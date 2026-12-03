@@ -24,7 +24,10 @@
 
 use std::fmt;
 
-use mugen_protocol::{validate_patch, validate_snapshot, Node, Patch, Snapshot, ValidationError};
+use mugen_protocol::{
+    validate_data_update, validate_patch, validate_snapshot, DataValue, Node, NodeKind, Patch,
+    Snapshot, ValidationError,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyError {
@@ -41,6 +44,10 @@ pub enum ApplyError {
     RootMove,
     /// A delete tried to remove the root.
     DeleteRoot,
+    /// A DataUpdate path could not be applied (bad pointer shape
+    /// for the current model, e.g. indexing into a scalar). The
+    /// stored data is untouched.
+    InvalidDataPath(String),
 }
 
 impl fmt::Display for ApplyError {
@@ -54,6 +61,7 @@ impl fmt::Display for ApplyError {
             ApplyError::Cycle(id) => write!(f, "move of node {id} would create a cycle"),
             ApplyError::RootMove => write!(f, "cannot move the root node"),
             ApplyError::DeleteRoot => write!(f, "cannot delete the root node"),
+            ApplyError::InvalidDataPath(path) => write!(f, "invalid data path {path:?}"),
         }
     }
 }
@@ -72,6 +80,9 @@ impl From<ValidationError> for ApplyError {
 pub struct TreeStore {
     version: u64,
     root: Node,
+    /// Data model for `Props.bind` resolution. Null until a
+    /// Snapshot carries data or a DataUpdate lands.
+    data: DataValue,
 }
 
 impl TreeStore {
@@ -81,6 +92,7 @@ impl TreeStore {
         Ok(Self {
             version: snapshot.version,
             root: snapshot.root,
+            data: snapshot.data.unwrap_or(DataValue::Null),
         })
     }
 
@@ -88,8 +100,41 @@ impl TreeStore {
         self.version
     }
 
+    // Inspection accessors: rendering uses resolved_root(); these
+    // expose the unresolved tree/model for tests and debugging.
+    #[allow(dead_code)]
     pub fn root(&self) -> &Node {
         &self.root
+    }
+
+    #[allow(dead_code)]
+    pub fn data(&self) -> &DataValue {
+        &self.data
+    }
+
+    /// The tree as rendered: bound nodes resolved against the data
+    /// model. Text nodes take the bound scalar as their text;
+    /// Inputs take it as their value. A missing path or non-scalar
+    /// value keeps the node's inline text (progressive rendering —
+    /// the value may arrive in a later DataUpdate).
+    pub fn resolved_root(&self) -> Node {
+        let mut root = self.root.clone();
+        resolve_bindings(&mut root, &self.data);
+        root
+    }
+
+    /// Apply one DataUpdate atomically: validate, apply to a clone,
+    /// validate the result, swap only on success. `Null` deletes
+    /// the key at `path` (A2UI v1.0 semantics); `""`/`"/"` replaces
+    /// the whole model. Tree version is untouched — data changes
+    /// are not tree changes.
+    pub fn apply_data_update(&mut self, path: &str, value: DataValue) -> Result<(), ApplyError> {
+        validate_data_update(path, &value)?;
+        let mut data = self.data.clone();
+        set_pointer(&mut data, path, value)?;
+        validate_data_update("", &data)?;
+        self.data = data;
+        Ok(())
     }
 
     /// Replace the tree with a full Snapshot. Validates first; on
@@ -103,6 +148,10 @@ impl TreeStore {
         validate_snapshot(&snapshot)?;
         self.version = snapshot.version;
         self.root = snapshot.root;
+        // A fresh Snapshot's data replaces the model wholesale;
+        // absent data resets to Null (bound nodes fall back to
+        // inline text until new data arrives).
+        self.data = snapshot.data.unwrap_or(DataValue::Null);
         Ok(())
     }
 
@@ -167,11 +216,98 @@ impl TreeStore {
         validate_snapshot(&Snapshot {
             version: patch.version,
             root: root.clone(),
+            data: None,
         })?;
 
         self.root = root;
         self.version = patch.version;
         Ok(())
+    }
+}
+
+/// Resolve `Props.bind` against the data model in place (on a
+/// clone — the stored tree keeps its inline text).
+fn resolve_bindings(node: &mut Node, data: &DataValue) {
+    if let Some(bind) = &node.props.bind {
+        if let Some(text) = data.get_pointer(bind).and_then(DataValue::as_display_text) {
+            match node.kind {
+                NodeKind::Input => node.props.value = Some(text),
+                _ => node.text = text,
+            }
+        }
+    }
+    for child in &mut node.children {
+        resolve_bindings(child, data);
+    }
+}
+
+/// Set `value` at an RFC 6901 pointer inside `data`, creating
+/// object keys along the way. `Null` deletes the key. Array indices
+/// must already exist (no sparse growth). Whole-model replace for
+/// `""`/`"/"`. Errors leave `data` partially mutated — callers
+/// apply to a clone and only swap on success.
+fn set_pointer(data: &mut DataValue, path: &str, value: DataValue) -> Result<(), ApplyError> {
+    if path.is_empty() || path == "/" {
+        *data = value;
+        return Ok(());
+    }
+    let segments: Vec<String> = path
+        .split('/')
+        .skip(1)
+        .map(|s| s.replace("~1", "/").replace("~0", "~"))
+        .collect();
+    let delete = matches!(value, DataValue::Null);
+    let mut current = data;
+    for segment in &segments[..segments.len() - 1] {
+        current = match current {
+            DataValue::Object(entries) => {
+                let pos = match entries.iter().position(|(k, _)| k == segment) {
+                    Some(pos) => pos,
+                    None => {
+                        entries.push((segment.clone(), DataValue::Object(Vec::new())));
+                        entries.len() - 1
+                    }
+                };
+                &mut entries[pos].1
+            }
+            DataValue::Array(items) => {
+                let index = segment
+                    .parse::<usize>()
+                    .map_err(|_| ApplyError::InvalidDataPath(path.to_string()))?;
+                items
+                    .get_mut(index)
+                    .ok_or_else(|| ApplyError::InvalidDataPath(path.to_string()))?
+            }
+            _ => return Err(ApplyError::InvalidDataPath(path.to_string())),
+        };
+    }
+    let last = &segments[segments.len() - 1];
+    match current {
+        DataValue::Object(entries) => {
+            if delete {
+                entries.retain(|(k, _)| k != last);
+            } else if let Some(entry) = entries.iter_mut().find(|(k, _)| k == last) {
+                entry.1 = value;
+            } else {
+                entries.push((last.clone(), value));
+            }
+            Ok(())
+        }
+        DataValue::Array(items) => {
+            let index = last
+                .parse::<usize>()
+                .map_err(|_| ApplyError::InvalidDataPath(path.to_string()))?;
+            let slot = items
+                .get_mut(index)
+                .ok_or_else(|| ApplyError::InvalidDataPath(path.to_string()))?;
+            if delete {
+                *slot = DataValue::Null;
+            } else {
+                *slot = value;
+            }
+            Ok(())
+        }
+        _ => Err(ApplyError::InvalidDataPath(path.to_string())),
     }
 }
 
@@ -270,6 +406,7 @@ mod tests {
         TreeStore::from_snapshot(Snapshot {
             version: 1,
             root: sample_tree(),
+            data: None,
         })
         .expect("sample tree is valid")
     }
@@ -475,6 +612,7 @@ mod tests {
             .apply_snapshot(Snapshot {
                 version: 42,
                 root: new_root,
+                data: None,
             })
             .expect("apply snapshot");
         assert_eq!(store.version(), 42);
@@ -487,7 +625,8 @@ mod tests {
         assert_eq!(
             store.apply_snapshot(Snapshot {
                 version: 43,
-                root: dup
+                root: dup,
+                data: None
             }),
             Err(ApplyError::Validation(ValidationError::DuplicateId(2)))
         );
@@ -503,6 +642,7 @@ mod tests {
             .apply_snapshot(Snapshot {
                 version: 42,
                 root: sample_tree(),
+                data: None,
             })
             .expect("apply v42");
         let mut restarted = Node::new(1, NodeKind::Box);
@@ -511,6 +651,7 @@ mod tests {
             .apply_snapshot(Snapshot {
                 version: 1,
                 root: restarted,
+                data: None,
             })
             .expect("lower-version snapshot must replace");
         assert_eq!(store.version(), 1);
@@ -533,16 +674,107 @@ mod tests {
         let ok = TreeStore::from_snapshot(Snapshot {
             version: 5,
             root: sample_tree(),
+            data: None,
         })
         .expect("valid snapshot");
         assert_eq!(ok.version(), 5);
         let bad = TreeStore::from_snapshot(Snapshot {
             version: 5,
             root: Node::new(0, NodeKind::Box),
+            data: None,
         });
         assert_eq!(
             bad.err(),
             Some(ApplyError::Validation(ValidationError::ZeroNodeId))
         );
+    }
+
+    fn bound_store() -> TreeStore {
+        let mut root = Node::new(1, NodeKind::Box);
+        let mut status = Node::text(2, "placeholder");
+        status.props.bind = Some("/status".into());
+        root.children.push(status);
+        let mut input = Node::new(3, NodeKind::Input);
+        input.props.bind = Some("/draft".into());
+        root.children.push(input);
+        let mut snap = Snapshot::new(1, root);
+        snap.data = Some(DataValue::Object(vec![
+            ("status".into(), DataValue::Text("LIVE".into())),
+            ("draft".into(), DataValue::Text("hello".into())),
+        ]));
+        TreeStore::from_snapshot(snap).expect("bound snapshot is valid")
+    }
+
+    #[test]
+    fn bindings_resolve_against_data() {
+        let store = bound_store();
+        let resolved = store.resolved_root();
+        assert_eq!(resolved.children[0].text, "LIVE");
+        assert_eq!(resolved.children[1].props.value.as_deref(), Some("hello"));
+        // Stored tree keeps inline text (resolution is a view).
+        assert_eq!(store.root().children[0].text, "placeholder");
+    }
+
+    #[test]
+    fn data_update_repaints_without_tree_version_change() {
+        let mut store = bound_store();
+        store
+            .apply_data_update("/status", DataValue::Text("2 OF 3 DONE".into()))
+            .expect("apply data update");
+        assert_eq!(store.version(), 1, "data updates do not bump tree version");
+        assert_eq!(store.resolved_root().children[0].text, "2 OF 3 DONE");
+    }
+
+    #[test]
+    fn data_update_null_deletes_and_falls_back_to_inline() {
+        let mut store = bound_store();
+        store
+            .apply_data_update("/status", DataValue::Null)
+            .expect("delete key");
+        assert_eq!(store.resolved_root().children[0].text, "placeholder");
+    }
+
+    #[test]
+    fn data_update_creates_nested_objects() {
+        let mut store = bound_store();
+        store
+            .apply_data_update("/meta/count", DataValue::Number(3.0))
+            .expect("create nested");
+        assert_eq!(
+            store.data().get_pointer("/meta/count"),
+            Some(&DataValue::Number(3.0))
+        );
+    }
+
+    #[test]
+    fn invalid_data_paths_are_rejected_safely() {
+        let mut store = bound_store();
+        let before = store.data().clone();
+        // Malformed pointer (protocol validation).
+        assert!(store.apply_data_update("status", DataValue::Null).is_err());
+        // Indexing into a scalar.
+        assert_eq!(
+            store.apply_data_update("/status/deep", DataValue::Text("x".into())),
+            Err(ApplyError::InvalidDataPath("/status/deep".into()))
+        );
+        assert_eq!(store.data(), &before, "failed updates keep the model");
+        // Array index that does not exist.
+        store
+            .apply_data_update(
+                "/items",
+                DataValue::Array(vec![DataValue::Text("a".into())]),
+            )
+            .expect("seed array");
+        let seeded = store.data().clone();
+        assert_eq!(
+            store.apply_data_update("/items/5", DataValue::Text("x".into())),
+            Err(ApplyError::InvalidDataPath("/items/5".into()))
+        );
+        assert_eq!(store.data(), &seeded, "failed updates keep the model");
+        // Whole-model replace works.
+        store
+            .apply_data_update("", DataValue::Object(vec![]))
+            .expect("replace whole model");
+        assert_eq!(store.resolved_root().children[0].text, "placeholder");
     }
 }
