@@ -7,8 +7,9 @@
 //!
 //!   {"type":"Hello","protocol_version":1,"app_id":"<endpoint>","shell_version":"0.1.0"}
 //!   {"type":"Welcome","protocol_version":1,"app_name":"Demo Tasks"}
-//!   {"type":"Snapshot","version":N,"root":Node}
+//!   {"type":"Snapshot","version":N,"root":Node,"data":{...}?}
 //!   {"type":"Patch","base_version":N,"version":M,"upserts":[Node],"deletes":[id],"moves":[...]}
+//!   {"type":"DataUpdate","path":"/status","value":<any>}  (null deletes)
 //!   {"type":"Event","event_id":N,"tree_version":N,"node_id":N,"kind":"Click","value":{"kind":"None"}}
 //!   {"type":"ResyncRequest","have_version":N}
 //!   {"type":"EventAck","event_id":N}
@@ -30,10 +31,10 @@ use std::fmt;
 
 use mugen_protocol::{
     Accessibility, AccessibilityRelationships, AccessibilityRole, AccessibilityStates, Align,
-    AutoComplete, Axis, CheckedState, ClientMessage, Color, CurrentState, Event, EventBinding,
-    EventErrorCode, EventKind, EventValue, Insets, InvalidState, Justify, Layout, LayoutKind,
-    Length, LivePoliteness, LiveRegion, LiveRelevant, Node, NodeKind, NodeMove, Patch, PopupKind,
-    PressedState, Props, ServerMessage, Snapshot, SortState, Style,
+    AutoComplete, Axis, CheckedState, ClientMessage, Color, CurrentState, DataValue, Event,
+    EventBinding, EventErrorCode, EventKind, EventValue, Insets, InvalidState, Justify, Layout,
+    LayoutKind, Length, LivePoliteness, LiveRegion, LiveRelevant, Node, NodeKind, NodeMove, Patch,
+    PopupKind, PressedState, Props, ServerMessage, Snapshot, SortState, Style,
 };
 use serde::{Deserialize, Serialize};
 
@@ -420,6 +421,8 @@ struct WireProps {
     placeholder: Option<String>,
     value: Option<String>,
     resource: Option<String>,
+    /// RFC 6901 JSON Pointer into the Snapshot data model.
+    bind: Option<String>,
 }
 
 /// Defaults mirror `AccessibilityStates::default()`: booleans false,
@@ -540,6 +543,16 @@ enum WireServerMessage {
     Snapshot {
         version: u64,
         root: Box<WireNode>,
+        /// Optional initial data model (JSON object). Absent in
+        /// pre-data-model apps; bound nodes then keep inline text.
+        #[serde(default)]
+        data: Option<serde_json::Value>,
+    },
+    /// Set/delete one data-model value at a JSON Pointer path.
+    /// `value: null` deletes the key (A2UI v1.0 semantics).
+    DataUpdate {
+        path: String,
+        value: serde_json::Value,
     },
     Patch {
         base_version: u64,
@@ -962,7 +975,34 @@ impl From<WireProps> for Props {
             placeholder: v.placeholder,
             value: v.value,
             resource: v.resource,
+            bind: v.bind,
         }
+    }
+}
+
+/// JSON -> protocol data value, depth-bounded so hostile nesting
+/// cannot overflow the stack. Excess depth becomes Null; the
+/// protocol validator then bounds the result properly.
+fn data_from_json(value: serde_json::Value, depth: usize) -> DataValue {
+    if depth > 64 {
+        return DataValue::Null;
+    }
+    match value {
+        serde_json::Value::Null => DataValue::Null,
+        serde_json::Value::Bool(b) => DataValue::Bool(b),
+        serde_json::Value::Number(n) => DataValue::Number(n.as_f64().unwrap_or(f64::NAN)),
+        serde_json::Value::String(s) => DataValue::Text(s),
+        serde_json::Value::Array(items) => DataValue::Array(
+            items
+                .into_iter()
+                .map(|v| data_from_json(v, depth + 1))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => DataValue::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, data_from_json(v, depth + 1)))
+                .collect(),
+        ),
     }
 }
 
@@ -1089,12 +1129,19 @@ impl From<WireServerMessage> for ServerMessage {
                 protocol_version,
                 app_name,
             },
-            WireServerMessage::Snapshot { version, root } => {
-                ServerMessage::Snapshot(Box::new(Snapshot {
-                    version,
-                    root: (*root).into(),
-                }))
-            }
+            WireServerMessage::Snapshot {
+                version,
+                root,
+                data,
+            } => ServerMessage::Snapshot(Box::new(Snapshot {
+                version,
+                root: (*root).into(),
+                data: data.map(|v| data_from_json(v, 0)),
+            })),
+            WireServerMessage::DataUpdate { path, value } => ServerMessage::DataUpdate {
+                path,
+                value: data_from_json(value, 0),
+            },
             WireServerMessage::Patch {
                 base_version,
                 version,
@@ -1557,6 +1604,7 @@ mod tests {
     const GOLDEN_PATCH: &str = include_str!("../../../docs/golden/patch-toggle.json");
     const GOLDEN_EVENT: &str = include_str!("../../../docs/golden/event-click.json");
     const GOLDEN_RESYNC: &str = include_str!("../../../docs/golden/resync-request.json");
+    const GOLDEN_DATA_UPDATE: &str = include_str!("../../../docs/golden/data-update.json");
 
     fn find_node(node: &Node, id: u64) -> Option<&Node> {
         if node.id == id {
@@ -1699,6 +1747,75 @@ mod tests {
             decode_client_message(GOLDEN_RESYNC).expect("resync"),
             ClientMessage::ResyncRequest { have_version: 1 }
         );
+    }
+
+    #[test]
+    fn golden_data_update_decodes() {
+        let message = decode_server_message(GOLDEN_DATA_UPDATE).expect("decode golden data update");
+        assert_eq!(
+            message,
+            ServerMessage::DataUpdate {
+                path: "/status".to_string(),
+                value: DataValue::Text("LIVE - 2 OF 3 DONE".to_string()),
+            }
+        );
+        // Null deletes; nested values map structurally.
+        let delete =
+            decode_server_message(r#"{"type":"DataUpdate","path":"/status","value":null}"#)
+                .expect("decode delete");
+        assert_eq!(
+            delete,
+            ServerMessage::DataUpdate {
+                path: "/status".to_string(),
+                value: DataValue::Null,
+            }
+        );
+        let nested = decode_server_message(
+            r#"{"type":"DataUpdate","path":"/tasks","value":[{"title":"Buy milk","done":true}]}"#,
+        )
+        .expect("decode nested");
+        let ServerMessage::DataUpdate { value, .. } = nested else {
+            panic!("expected DataUpdate, got {nested:?}");
+        };
+        assert_eq!(
+            value.get_pointer("/0/title"),
+            Some(&DataValue::Text("Buy milk".into()))
+        );
+    }
+
+    #[test]
+    fn bound_snapshot_decodes_with_data_and_bind() {
+        let json = r#"{
+            "type": "Snapshot", "version": 1,
+            "data": {"status": "LIVE", "count": 3},
+            "root": {"id": 1, "kind": "Box", "children": [
+                {"id": 2, "kind": "Text", "text": "placeholder", "props": {"bind": "/status"}}
+            ]}
+        }"#;
+        let message = decode_server_message(json).expect("decode bound snapshot");
+        let ServerMessage::Snapshot(snapshot) = message else {
+            panic!("expected Snapshot, got {message:?}");
+        };
+        assert!(validate_snapshot(&snapshot).is_ok());
+        assert_eq!(
+            snapshot.root.children[0].props.bind.as_deref(),
+            Some("/status")
+        );
+        let data = snapshot.data.expect("data model present");
+        assert_eq!(
+            data.get_pointer("/status"),
+            Some(&DataValue::Text("LIVE".into()))
+        );
+        assert_eq!(data.get_pointer("/count"), Some(&DataValue::Number(3.0)));
+        // Pre-data-model snapshots still decode (backward compatible).
+        let old = decode_server_message(
+            r#"{"type":"Snapshot","version":1,"root":{"id":1,"kind":"Box"}}"#,
+        )
+        .expect("decode old snapshot");
+        let ServerMessage::Snapshot(old) = old else {
+            panic!("expected Snapshot, got {old:?}");
+        };
+        assert_eq!(old.data, None);
     }
 
     #[test]

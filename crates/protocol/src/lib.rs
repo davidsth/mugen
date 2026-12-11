@@ -10,6 +10,9 @@ pub const MAX_TEXT_LEN: usize = 100_000;
 pub const MAX_EVENT_TEXT_LEN: usize = 16_384;
 pub const MAX_PATCH_OPERATIONS: usize = 10_000;
 pub const MAX_HANDLER_NAME_LEN: usize = 128;
+pub const MAX_BIND_PATH_LEN: usize = 512;
+pub const MAX_DATA_DEPTH: usize = 32;
+pub const MAX_DATA_NODES: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodeKind { Box, Text, Image, Scroll, Stack, Input, Button, List, Canvas, Video }
@@ -255,7 +258,64 @@ impl Default for Layout {
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Props {
-    pub placeholder: Option<String>, pub value: Option<String>, pub resource: Option<String>,
+    pub placeholder: Option<String>,
+    pub value: Option<String>,
+    pub resource: Option<String>,
+    /// Optional data binding: an RFC 6901 JSON Pointer (e.g.
+    /// "/status", "/tasks/0/title") into the Snapshot's data model.
+    /// When set on a Text node, the shell displays the bound scalar
+    /// instead of `text`; on an Input, it seeds `value`. A missing
+    /// path keeps the inline text (progressive rendering). See
+    /// docs/a2ui-learnings.md and docs/protocol-v1.md "Data model".
+    pub bind: Option<String>,
+}
+
+/// A typed data-model value (A2UI-style separate data channel).
+/// The protocol crate stays serialization-free; the shell's wire
+/// codec maps this to/from JSON. Bounded by MAX_DATA_* validation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DataValue {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Text(String),
+    Array(Vec<DataValue>),
+    Object(Vec<(String, DataValue)>),
+}
+impl DataValue {
+    /// Look up an RFC 6901 JSON Pointer. `""` and `"/"` mean the
+    /// whole value. Returns None for a missing key/index or a
+    /// malformed pointer (callers validate pointers first).
+    pub fn get_pointer(&self, pointer: &str) -> Option<&DataValue> {
+        if pointer.is_empty() || pointer == "/" {
+            return Some(self);
+        }
+        let mut current = self;
+        for segment in pointer.split('/').skip(1) {
+            let key = segment.replace("~1", "/").replace("~0", "~");
+            current = match current {
+                DataValue::Object(entries) => {
+                    entries.iter().find(|(k, _)| *k == key).map(|(_, v)| v)?
+                }
+                DataValue::Array(items) => items.get(key.parse::<usize>().ok()?)?,
+                _ => return None,
+            };
+        }
+        Some(current)
+    }
+    /// Display form for a bound Text/Input node: scalars only.
+    /// Objects/arrays/null have no display form (None).
+    pub fn as_display_text(&self) -> Option<String> {
+        match self {
+            DataValue::Text(s) => Some(s.clone()),
+            DataValue::Bool(b) => Some(b.to_string()),
+            DataValue::Number(n) if n.fract() == 0.0 && n.abs() < 1e15 => {
+                Some(format!("{}", *n as i64))
+            }
+            DataValue::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventBinding { pub event: EventKind, pub handler: String }
@@ -278,7 +338,18 @@ impl Node {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Snapshot { pub version: u64, pub root: Node }
+pub struct Snapshot {
+    pub version: u64, pub root: Node,
+    /// Optional initial data model for `Props.bind` resolution.
+    /// None (the common case) means no data channel; bound nodes
+    /// keep their inline text until a DataUpdate arrives.
+    pub data: Option<DataValue>,
+}
+impl Snapshot {
+    pub fn new(version: u64, root: Node) -> Self {
+        Self { version, root, data: None }
+    }
+}
 #[derive(Debug, Clone, PartialEq)]
 pub struct Patch {
     pub base_version: u64, pub version: u64, pub upserts: Vec<Node>,
@@ -299,6 +370,11 @@ pub enum ClientMessage {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerMessage {
     Welcome { protocol_version: u32, app_name: String }, Snapshot(Box<Snapshot>), Patch(Patch),
+    /// Set (or, with Null, delete) one value in the data model at
+    /// an RFC 6901 JSON Pointer path. The shell re-resolves bound
+    /// nodes locally; no tree version change. Additive: apps that
+    /// never send it are unaffected.
+    DataUpdate { path: String, value: DataValue },
     EventError { event_id: u64, code: EventErrorCode, message: String },
     Ping { nonce: u64 }, Pong { nonce: u64 },
 }
@@ -312,13 +388,98 @@ pub enum ValidationError {
     UnknownAccessibilityReference(u64), MultipleAccessibilityOwners(u64),
     AccessibilityOwnershipCycle(u64), InvalidActiveDescendant(u64),
     InvalidAccessibilityState, InvalidAccessibilityRange, InvalidLiveRegionConfiguration,
+    InvalidBindPath, InvalidDataValue,
 }
 
 pub fn validate_snapshot(snapshot: &Snapshot) -> Result<(), ValidationError> {
     let mut seen = HashSet::new();
     let mut count = 0;
     validate_node(&snapshot.root, 1, &mut count, &mut seen)?;
-    validate_accessibility_relationships(&snapshot.root, &seen)
+    validate_accessibility_relationships(&snapshot.root, &seen)?;
+    if let Some(data) = &snapshot.data {
+        let mut nodes = 0;
+        validate_data_value(data, 1, &mut nodes)?;
+    }
+    Ok(())
+}
+
+/// An RFC 6901 JSON Pointer: "" (whole document) or "/" followed by
+/// reference tokens where "~" only appears as "~0" or "~1".
+/// Bounded length and segment count; no other syntax is accepted.
+pub fn valid_json_pointer(pointer: &str) -> bool {
+    if pointer.len() > MAX_BIND_PATH_LEN {
+        return false;
+    }
+    if pointer.is_empty() {
+        return true;
+    }
+    if !pointer.starts_with('/') {
+        return false;
+    }
+    let mut segments = 0;
+    for segment in pointer.split('/').skip(1) {
+        segments += 1;
+        if segments > MAX_DATA_DEPTH {
+            return false;
+        }
+        let bytes = segment.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'~' {
+                if i + 1 >= bytes.len() || (bytes[i + 1] != b'0' && bytes[i + 1] != b'1') {
+                    return false;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    true
+}
+
+fn validate_data_value(
+    value: &DataValue,
+    depth: usize,
+    count: &mut usize,
+) -> Result<(), ValidationError> {
+    if depth > MAX_DATA_DEPTH {
+        return Err(ValidationError::InvalidDataValue);
+    }
+    *count += 1;
+    if *count > MAX_DATA_NODES {
+        return Err(ValidationError::InvalidDataValue);
+    }
+    match value {
+        DataValue::Number(n) if !n.is_finite() => Err(ValidationError::InvalidDataValue),
+        DataValue::Text(s) if s.len() > MAX_TEXT_LEN => Err(ValidationError::InvalidDataValue),
+        DataValue::Array(items) => {
+            for item in items {
+                validate_data_value(item, depth + 1, count)?;
+            }
+            Ok(())
+        }
+        DataValue::Object(entries) => {
+            let mut keys = HashSet::new();
+            for (key, item) in entries {
+                if key.len() > MAX_BIND_PATH_LEN || !keys.insert(key) {
+                    return Err(ValidationError::InvalidDataValue);
+                }
+                validate_data_value(item, depth + 1, count)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Validate one DataUpdate message (path syntax + bounded value).
+pub fn validate_data_update(path: &str, value: &DataValue) -> Result<(), ValidationError> {
+    if !valid_json_pointer(path) {
+        return Err(ValidationError::InvalidBindPath);
+    }
+    let mut count = 0;
+    validate_data_value(value, 1, &mut count)
 }
 
 fn validate_node(node: &Node, depth: usize, count: &mut usize, seen: &mut HashSet<u64>) -> Result<(), ValidationError> {
@@ -340,6 +501,11 @@ fn validate_node(node: &Node, depth: usize, count: &mut usize, seen: &mut HashSe
     if let Some(uri) = &node.props.resource {
         if !(uri.starts_with("app://") || uri.starts_with("https://")) {
             return Err(ValidationError::InvalidResourceScheme);
+        }
+    }
+    if let Some(bind) = &node.props.bind {
+        if !valid_json_pointer(bind) {
+            return Err(ValidationError::InvalidBindPath);
         }
     }
     validate_layout(&node.layout)?;
@@ -993,20 +1159,20 @@ mod tests {
     }
 
     #[test] fn valid_snapshot_passes() {
-        assert!(validate_snapshot(&Snapshot { version: 1, root: sample_tree() }).is_ok());
+        assert!(validate_snapshot(&Snapshot { version: 1, root: sample_tree(), data: None }).is_ok());
     }
     #[test] fn duplicate_and_zero_ids_are_rejected() {
         let mut root = sample_tree(); root.children.push(Node::text(2, "duplicate"));
-        assert_eq!(validate_snapshot(&Snapshot { version: 1, root }), Err(ValidationError::DuplicateId(2)));
-        assert_eq!(validate_snapshot(&Snapshot { version: 1, root: Node::new(0, NodeKind::Box) }), Err(ValidationError::ZeroNodeId));
+        assert_eq!(validate_snapshot(&Snapshot { version: 1, root, data: None }), Err(ValidationError::DuplicateId(2)));
+        assert_eq!(validate_snapshot(&Snapshot { version: 1, root: Node::new(0, NodeKind::Box), data: None }), Err(ValidationError::ZeroNodeId));
     }
     #[test] fn unsafe_resource_schemes_are_rejected() {
         let mut root = sample_tree(); root.props.resource = Some("javascript:alert(1)".into());
-        assert_eq!(validate_snapshot(&Snapshot { version: 1, root }), Err(ValidationError::InvalidResourceScheme));
+        assert_eq!(validate_snapshot(&Snapshot { version: 1, root, data: None }), Err(ValidationError::InvalidResourceScheme));
     }
     #[test] fn handler_names_are_symbolic_not_code() {
         let mut root = sample_tree(); root.children[1].events[0].handler = "tasks.add();panic".into();
-        assert_eq!(validate_snapshot(&Snapshot { version: 1, root }), Err(ValidationError::InvalidHandler));
+        assert_eq!(validate_snapshot(&Snapshot { version: 1, root, data: None }), Err(ValidationError::InvalidHandler));
     }
     #[test] fn patches_require_monotonic_versions() {
         let bad = Patch { base_version: 4, version: 4, upserts: vec![], deletes: vec![], moves: vec![] };
@@ -1022,23 +1188,23 @@ mod tests {
     #[test] fn invalid_layout_numbers_are_rejected() {
         let mut root = sample_tree();
         root.layout.gap = -1.0;
-        assert_eq!(validate_snapshot(&Snapshot { version: 1, root }), Err(ValidationError::InvalidNumber));
+        assert_eq!(validate_snapshot(&Snapshot { version: 1, root, data: None }), Err(ValidationError::InvalidNumber));
 
         let mut root = sample_tree();
         root.layout.width = Length::Percent(101.0);
-        assert_eq!(validate_snapshot(&Snapshot { version: 1, root }), Err(ValidationError::InvalidNumber));
+        assert_eq!(validate_snapshot(&Snapshot { version: 1, root, data: None }), Err(ValidationError::InvalidNumber));
     }
 
     #[test] fn invalid_style_numbers_are_rejected() {
         let mut root = sample_tree();
         root.style.opacity = f32::NAN;
-        assert_eq!(validate_snapshot(&Snapshot { version: 1, root }), Err(ValidationError::InvalidNumber));
+        assert_eq!(validate_snapshot(&Snapshot { version: 1, root, data: None }), Err(ValidationError::InvalidNumber));
     }
 
     #[test] fn handler_name_length_is_bounded() {
         let mut root = sample_tree();
         root.children[1].events[0].handler = "a".repeat(MAX_HANDLER_NAME_LEN + 1);
-        assert_eq!(validate_snapshot(&Snapshot { version: 1, root }), Err(ValidationError::InvalidHandler));
+        assert_eq!(validate_snapshot(&Snapshot { version: 1, root, data: None }), Err(ValidationError::InvalidHandler));
     }
 
     #[test] fn patch_conflicting_operations_are_rejected() {
@@ -1059,7 +1225,7 @@ mod tests {
         let mut root = sample_tree();
         root.accessibility.relationships.labelled_by.push(99);
         assert_eq!(
-            validate_snapshot(&Snapshot { version: 1, root }),
+            validate_snapshot(&Snapshot { version: 1, root, data: None }),
             Err(ValidationError::UnknownAccessibilityReference(99))
         );
     }
@@ -1069,18 +1235,18 @@ mod tests {
         let mut repeated = sample_tree();
         repeated.accessibility.role = Some(AccessibilityRole::Button);
         repeated.accessibility.relationships.labelled_by = vec![2, 2];
-        assert!(validate_snapshot(&Snapshot { version: 1, root: repeated }).is_ok());
+        assert!(validate_snapshot(&Snapshot { version: 1, root: repeated, data: None }).is_ok());
     }
 
     #[test]
     fn accessibility_owns_reparents_descendants_and_detects_tree_cycles() {
         let mut root = sample_tree();
         root.children[1].accessibility.relationships.owns = vec![2];
-        assert!(validate_snapshot(&Snapshot { version: 1, root: root.clone() }).is_ok());
+        assert!(validate_snapshot(&Snapshot { version: 1, root: root.clone(), data: None }).is_ok());
 
         root.children[0].accessibility.relationships.owns = vec![3];
         assert!(matches!(
-            validate_snapshot(&Snapshot { version: 1, root }),
+            validate_snapshot(&Snapshot { version: 1, root, data: None }),
             Err(ValidationError::AccessibilityOwnershipCycle(_))
         ));
     }
@@ -1091,11 +1257,11 @@ mod tests {
         root.accessibility.role = Some(AccessibilityRole::ListBox);
         root.children[0].accessibility.role = Some(AccessibilityRole::Option);
         root.accessibility.relationships.active_descendant = Some(2);
-        assert!(validate_snapshot(&Snapshot { version: 1, root: root.clone() }).is_ok());
+        assert!(validate_snapshot(&Snapshot { version: 1, root: root.clone(), data: None }).is_ok());
 
         root.accessibility.relationships.active_descendant = Some(1);
         assert_eq!(
-            validate_snapshot(&Snapshot { version: 1, root }),
+            validate_snapshot(&Snapshot { version: 1, root, data: None }),
             Err(ValidationError::InvalidActiveDescendant(1))
         );
     }
@@ -1105,7 +1271,7 @@ mod tests {
         let mut root = sample_tree();
         root.accessibility.states.current = Some(CurrentState::Page);
         root.accessibility.states.busy = true;
-        assert!(validate_snapshot(&Snapshot { version: 1, root }).is_ok());
+        assert!(validate_snapshot(&Snapshot { version: 1, root, data: None }).is_ok());
     }
 
     #[test]
@@ -1114,13 +1280,13 @@ mod tests {
         decorative.accessibility.role = Some(AccessibilityRole::Presentation);
         decorative.accessibility.name = Some("Decorative".into());
         assert_eq!(
-            validate_snapshot(&Snapshot { version: 1, root: decorative }),
+            validate_snapshot(&Snapshot { version: 1, root: decorative, data: None }),
             Err(ValidationError::NameProhibitedForRole)
         );
 
         let mut math = Node::new(1, NodeKind::Text);
         math.accessibility.role = Some(AccessibilityRole::Math);
-        assert!(validate_snapshot(&Snapshot { version: 1, root: math }).is_ok());
+        assert!(validate_snapshot(&Snapshot { version: 1, root: math, data: None }).is_ok());
     }
 
     #[test]
@@ -1129,7 +1295,7 @@ mod tests {
         multiple_owners.accessibility.relationships.owns = vec![2];
         multiple_owners.children[1].accessibility.relationships.owns = vec![2];
         assert_eq!(
-            validate_snapshot(&Snapshot { version: 1, root: multiple_owners }),
+            validate_snapshot(&Snapshot { version: 1, root: multiple_owners, data: None }),
             Err(ValidationError::MultipleAccessibilityOwners(2))
         );
 
@@ -1137,7 +1303,7 @@ mod tests {
         cycle.accessibility.relationships.owns = vec![2];
         cycle.children[0].accessibility.relationships.owns = vec![1];
         assert!(matches!(
-            validate_snapshot(&Snapshot { version: 1, root: cycle }),
+            validate_snapshot(&Snapshot { version: 1, root: cycle, data: None }),
             Err(ValidationError::AccessibilityOwnershipCycle(_))
         ));
     }
@@ -1148,23 +1314,23 @@ mod tests {
         root.accessibility.role = Some(AccessibilityRole::Textbox);
         root.accessibility.states.checked = Some(CheckedState::True);
         assert_eq!(
-            validate_snapshot(&Snapshot { version: 1, root }),
+            validate_snapshot(&Snapshot { version: 1, root, data: None }),
             Err(ValidationError::InvalidAccessibilityState)
         );
 
         let mut button = Node::new(7, NodeKind::Button);
         button.accessibility.states.pressed = Some(PressedState::Mixed);
-        assert!(validate_snapshot(&Snapshot { version: 1, root: button }).is_ok());
+        assert!(validate_snapshot(&Snapshot { version: 1, root: button, data: None }).is_ok());
 
         let mut option = Node::new(8, NodeKind::Text);
         option.accessibility.role = Some(AccessibilityRole::Option);
         option.accessibility.states.checked = Some(CheckedState::True);
-        assert!(validate_snapshot(&Snapshot { version: 1, root: option }).is_ok());
+        assert!(validate_snapshot(&Snapshot { version: 1, root: option, data: None }).is_ok());
 
         let mut checkbox = Node::new(9, NodeKind::Input);
         checkbox.accessibility.role = Some(AccessibilityRole::Checkbox);
         assert_eq!(
-            validate_snapshot(&Snapshot { version: 1, root: checkbox }),
+            validate_snapshot(&Snapshot { version: 1, root: checkbox, data: None }),
             Err(ValidationError::InvalidAccessibilityState)
         );
     }
@@ -1177,7 +1343,7 @@ mod tests {
         root.accessibility.states.value_max = Some(10.0);
         root.accessibility.states.value_now = Some(11.0);
         assert_eq!(
-            validate_snapshot(&Snapshot { version: 1, root }),
+            validate_snapshot(&Snapshot { version: 1, root, data: None }),
             Err(ValidationError::InvalidAccessibilityRange)
         );
     }
@@ -1187,16 +1353,114 @@ mod tests {
         let mut empty = Node::new(1, NodeKind::Button);
         empty.accessibility.name = Some("  ".into());
         assert_eq!(
-            validate_snapshot(&Snapshot { version: 1, root: empty }),
+            validate_snapshot(&Snapshot { version: 1, root: empty, data: None }),
             Err(ValidationError::EmptyAccessibilityName)
         );
 
         let mut long = Node::new(1, NodeKind::Button);
         long.accessibility.name = Some("x".repeat(MAX_TEXT_LEN + 1));
         assert_eq!(
-            validate_snapshot(&Snapshot { version: 1, root: long }),
+            validate_snapshot(&Snapshot { version: 1, root: long, data: None }),
             Err(ValidationError::TextTooLong)
         );
+    }
+
+    #[test]
+    fn json_pointer_syntax_is_validated() {
+        assert!(valid_json_pointer(""));
+        assert!(valid_json_pointer("/"));
+        assert!(valid_json_pointer("/status"));
+        assert!(valid_json_pointer("/tasks/0/title"));
+        assert!(valid_json_pointer("/a~1b/c~0d"));
+        assert!(!valid_json_pointer("status"));
+        assert!(!valid_json_pointer("/a~2b"));
+        assert!(!valid_json_pointer("/a~"));
+        assert!(!valid_json_pointer(&"/x".repeat(40)));
+    }
+
+    #[test]
+    fn bind_paths_are_validated_on_nodes() {
+        let mut root = sample_tree();
+        root.children[0].props.bind = Some("/status".into());
+        assert!(validate_snapshot(&Snapshot {
+            version: 1,
+            root: root.clone(),
+            data: None
+        })
+        .is_ok());
+        root.children[0].props.bind = Some("status".into());
+        assert_eq!(
+            validate_snapshot(&Snapshot {
+                version: 1,
+                root,
+                data: None
+            }),
+            Err(ValidationError::InvalidBindPath)
+        );
+    }
+
+    #[test]
+    fn data_values_are_bounded() {
+        let good = DataValue::Object(vec![
+            ("status".into(), DataValue::Text("LIVE".into())),
+            ("count".into(), DataValue::Number(3.0)),
+        ]);
+        let mut snap = Snapshot::new(1, sample_tree());
+        snap.data = Some(good.clone());
+        assert!(validate_snapshot(&snap).is_ok());
+        assert!(validate_data_update("/status", &DataValue::Text("DONE".into())).is_ok());
+        assert_eq!(
+            validate_data_update("status", &DataValue::Null),
+            Err(ValidationError::InvalidBindPath)
+        );
+        assert_eq!(
+            validate_data_update("/x", &DataValue::Number(f64::NAN)),
+            Err(ValidationError::InvalidDataValue)
+        );
+        let dup = DataValue::Object(vec![
+            ("a".into(), DataValue::Null),
+            ("a".into(), DataValue::Null),
+        ]);
+        assert_eq!(
+            validate_data_update("", &dup),
+            Err(ValidationError::InvalidDataValue)
+        );
+    }
+
+    #[test]
+    fn data_pointer_lookup_and_display() {
+        let data = DataValue::Object(vec![
+            ("status".into(), DataValue::Text("LIVE".into())),
+            (
+                "tasks".into(),
+                DataValue::Array(vec![DataValue::Object(vec![(
+                    "title".into(),
+                    DataValue::Text("Buy milk".into()),
+                )])]),
+            ),
+            ("count".into(), DataValue::Number(3.0)),
+        ]);
+        assert_eq!(
+            data.get_pointer("/status"),
+            Some(&DataValue::Text("LIVE".into()))
+        );
+        assert_eq!(
+            data.get_pointer("/tasks/0/title"),
+            Some(&DataValue::Text("Buy milk".into()))
+        );
+        assert_eq!(data.get_pointer("/missing"), None);
+        assert_eq!(data.get_pointer("/tasks/9/title"), None);
+        assert_eq!(data.get_pointer(""), Some(&data));
+        assert_eq!(
+            DataValue::Number(3.0).as_display_text().as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            DataValue::Bool(true).as_display_text().as_deref(),
+            Some("true")
+        );
+        assert_eq!(DataValue::Null.as_display_text(), None);
+        assert_eq!(data.as_display_text(), None);
     }
 
 }

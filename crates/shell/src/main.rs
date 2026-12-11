@@ -187,6 +187,7 @@ fn validated(tree: Node) -> Node {
     let snap = Snapshot {
         version: 1,
         root: tree.clone(),
+        data: None,
     };
     match validate_snapshot(&snap) {
         Ok(()) => tree,
@@ -522,7 +523,7 @@ impl App {
                         Ok(()) => {
                             let first_live = !app.live;
                             if let Some(store) = &app.store {
-                                app.tree = store.root().clone();
+                                app.tree = store.resolved_root();
                                 app.tree_version = store.version();
                             }
                             app.live = true;
@@ -601,7 +602,7 @@ impl App {
                         match &mut app.store {
                             Some(store) => match store.apply_patch(patch) {
                                 Ok(()) => {
-                                    app.tree = store.root().clone();
+                                    app.tree = store.resolved_root();
                                     app.tree_version = store.version();
                                     println!(
                                         "Mugen: app {app_index} patch applied (tree version {})",
@@ -632,6 +633,37 @@ impl App {
                 if let Some(message) = resync {
                     self.send_client(app_index, &message);
                 }
+                changed
+            }
+            ServerMessage::DataUpdate { path, value } => {
+                let changed = {
+                    let Some(app) = self.apps.get_mut(app_index) else {
+                        return false;
+                    };
+                    // Same guard as Patch: no data updates against
+                    // the previous connection's model.
+                    if app.awaiting_snapshot {
+                        eprintln!(
+                            "Mugen: app {app_index} data update before first snapshot of this connection; ignoring"
+                        );
+                        false
+                    } else {
+                        match &mut app.store {
+                            Some(store) => match store.apply_data_update(&path, value) {
+                                Ok(()) => {
+                                    app.tree = store.resolved_root();
+                                    println!("Mugen: app {app_index} data update applied ({path})");
+                                    true
+                                }
+                                Err(err) => {
+                                    eprintln!("Mugen: app {app_index} data update rejected: {err}");
+                                    false
+                                }
+                            },
+                            None => false,
+                        }
+                    }
+                };
                 changed
             }
             ServerMessage::EventError {
